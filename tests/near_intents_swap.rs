@@ -15,12 +15,17 @@ use zecli::secret::keychain::MemoryCredentialStore;
 use zecli::storage::WalletPaths;
 use zecli::storage::db::open_encrypted_connection;
 use zecli::storage::lock::LockKind;
-use zecli::swap::SwapProvider;
-use zecli::swap::executor::{OutboundSwapInput, execute_outbound_swap};
+use zecli::storage::migrations::init_extension_tables;
+use zecli::swap::executor::{
+    InboundSwapInput, OutboundSwapInput, execute_inbound_swap, execute_outbound_swap,
+};
 use zecli::swap::near_intents::{NearIntentsClient, decimal_to_atomic_string};
+use zecli::swap::{SwapDirection, SwapProvider};
 use zecli::sync::lwd::{BoxFuture, LwdClient};
-use zecli::wallet::address::{derive_new_shielded_address, get_transparent_address};
-use zecli::wallet::lifecycle::{create_wallet, open_wallet};
+use zecli::wallet::address::{
+    derive_new_shielded_address, get_account_ufvk, get_transparent_address,
+};
+use zecli::wallet::lifecycle::{create_wallet, import_ufvk_wallet, open_wallet};
 
 struct MockLwd {
     broadcasts: usize,
@@ -96,6 +101,24 @@ async fn mount_tokens(server: &MockServer) {
                 "decimals": 6,
                 "blockchain": "base",
                 "symbol": "USDC"
+            },
+            {
+                "assetId": "nep141:eth.omft.near",
+                "decimals": 18,
+                "blockchain": "eth",
+                "symbol": "ETH"
+            },
+            {
+                "assetId": "nep141:sol.omft.near",
+                "decimals": 9,
+                "blockchain": "sol",
+                "symbol": "SOL"
+            },
+            {
+                "assetId": "nep141:btc.omft.near",
+                "decimals": 8,
+                "blockchain": "btc",
+                "symbol": "BTC"
             }
         ])))
         .mount(server)
@@ -716,4 +739,377 @@ async fn rejects_malicious_inflated_exact_input_and_deflated_exact_output_quotes
     .unwrap_err();
     assert_eq!(out_err.exit_code(), ExitCode::Network);
     assert_eq!(lwd.broadcasts, 0);
+}
+
+#[tokio::test]
+async fn inbound_swap_base_usdc_to_shielded_zec_with_wait_persists_and_settles() {
+    let server = MockServer::start().await;
+    mount_tokens(&server).await;
+
+    let tmp = TempDir::new().unwrap();
+    let store = MemoryCredentialStore::new();
+    create_wallet(
+        tmp.path(),
+        "inbound-w",
+        WalletNetwork::Main,
+        AuthMode::Vault,
+        Some(2_700_000),
+        None,
+        &store,
+        &creds(),
+    )
+    .unwrap();
+    let mut opened = open_wallet(
+        tmp.path(),
+        Some("inbound-w"),
+        LockKind::Exclusive,
+        &store,
+        &creds(),
+    )
+    .unwrap();
+    let fresh_receiving_ua = derive_new_shielded_address(&mut opened.db).unwrap();
+    assert!(fresh_receiving_ua.starts_with("u1"));
+    let conn = open_encrypted_connection(&opened.paths.db_path, opened.secrets.db_key()).unwrap();
+
+    let ext_deposit_addr = "0x9999999999999999999999999999999999999999";
+    let deadline = (Utc::now() + ChronoDuration::minutes(20)).to_rfc3339();
+    Mock::given(method("POST"))
+        .and(path("/v0/quote"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "quote": {
+                "depositAddress": ext_deposit_addr,
+                "amountIn": "25000000",
+                "amountInFormatted": "25.00",
+                "amountOut": "75000000",
+                "amountOutFormatted": "0.75",
+                "deadline": deadline,
+                "timeEstimate": 45
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let poll_count = Arc::new(AtomicUsize::new(0));
+    let poll_clone = poll_count.clone();
+    let settled_zec_txid = "ab".repeat(32);
+    let settled_clone = settled_zec_txid.clone();
+    Mock::given(method("GET"))
+        .and(path("/v0/status"))
+        .and(query_param("depositAddress", ext_deposit_addr))
+        .respond_with(move |_req: &wiremock::Request| {
+            let n = poll_clone.fetch_add(1, Ordering::SeqCst);
+            let status = match n {
+                0 => "PENDING_DEPOSIT",
+                1 => "PROCESSING",
+                _ => "SUCCESS",
+            };
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": status,
+                "swapDetails": {
+                    "destinationChainTxHashes": [{"hash": settled_clone}]
+                }
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let ni = NearIntentsClient::new(Some(&server.uri()), None, None).unwrap();
+    let input = InboundSwapInput {
+        wallet_name: "inbound-w".into(),
+        network: WalletNetwork::Main,
+        allow_non_mainnet_mock: true,
+        from_asset: "base:USDC".into(),
+        refund_address: "0x1234567890abcdef1234567890abcdef12345678".into(),
+        amount_in: Some("25".into()),
+        amount_zec: None,
+        slippage_bps: 100,
+        min_expiry_secs: 180,
+        dry_run: false,
+        wait: true,
+        wait_timeout_secs: 10,
+        poll_interval: Duration::from_millis(10),
+        receiving_address: fresh_receiving_ua.clone(),
+    };
+
+    let res = execute_inbound_swap(&ni, &conn, &input).await.unwrap();
+    assert_eq!(res.direction, SwapDirection::Inbound);
+    assert_eq!(res.origin_asset, "base:USDC");
+    assert_eq!(res.destination_asset, "zec:ZEC");
+    assert_eq!(res.deposit_address.as_deref(), Some(ext_deposit_addr));
+    assert_eq!(res.receiving_address, fresh_receiving_ua);
+    assert_eq!(res.amount_in_atomic, "25000000");
+    assert_eq!(res.expected_amount_out_zatoshis, 75_000_000);
+    assert_eq!(res.expected_amount_out_zec, "0.75000000");
+    assert_eq!(res.status, "SUCCESS");
+    assert_eq!(
+        res.destination_tx_hash.as_deref(),
+        Some(settled_zec_txid.as_str())
+    );
+
+    // Verify inbound tracking row persisted in encrypted ext_zecli_swaps table
+    let row: (String, String, String, String, i64, String, String) = conn
+        .query_row(
+            r#"
+            SELECT direction, origin_asset, amount_in_atomic, destination_address,
+                   expected_amount_out_zatoshis, status, txid
+            FROM ext_zecli_swaps
+            WHERE deposit_address = ?1
+            "#,
+            [ext_deposit_addr],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(row.0, "inbound");
+    assert_eq!(row.1, "base:USDC");
+    assert_eq!(row.2, "25000000");
+    assert_eq!(row.3, fresh_receiving_ua);
+    assert_eq!(row.4, 75_000_000);
+    assert_eq!(row.5, "SUCCESS");
+    assert_eq!(row.6, settled_zec_txid);
+}
+
+#[tokio::test]
+async fn inbound_swap_handles_18_decimal_eth_above_u64_max_dry_run_and_watch_only_wallet() {
+    let server = MockServer::start().await;
+    mount_tokens(&server).await;
+
+    let tmp = TempDir::new().unwrap();
+    let store = MemoryCredentialStore::new();
+    create_wallet(
+        tmp.path(),
+        "origin-signer",
+        WalletNetwork::Main,
+        AuthMode::Vault,
+        Some(2_700_000),
+        None,
+        &store,
+        &creds(),
+    )
+    .unwrap();
+    let opened_src = open_wallet(
+        tmp.path(),
+        Some("origin-signer"),
+        LockKind::Shared,
+        &store,
+        &creds(),
+    )
+    .unwrap();
+    let ufvk = get_account_ufvk(&opened_src.db).unwrap();
+    drop(opened_src);
+
+    // Import watch-only wallet and verify it can execute inbound swaps without spending keys
+    import_ufvk_wallet(
+        tmp.path(),
+        "watch-recv",
+        &ufvk,
+        WalletNetwork::Main,
+        AuthMode::Vault,
+        Some(2_700_000),
+        None,
+        &store,
+        &creds(),
+    )
+    .unwrap();
+    let mut watch_opened = open_wallet(
+        tmp.path(),
+        Some("watch-recv"),
+        LockKind::Exclusive,
+        &store,
+        &creds(),
+    )
+    .unwrap();
+    let watch_ua = derive_new_shielded_address(&mut watch_opened.db).unwrap();
+    let conn =
+        open_encrypted_connection(&watch_opened.paths.db_path, watch_opened.secrets.db_key())
+            .unwrap();
+
+    // 20 ETH = 20_000_000_000_000_000_000 wei (exceeds u64::MAX = 18_446_744_073_709_551_615)
+    let deadline = (Utc::now() + ChronoDuration::minutes(20)).to_rfc3339();
+    Mock::given(method("POST"))
+        .and(path("/v0/quote"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "quote": {
+                "depositAddress": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "amountIn": "20000000000000000000",
+                "amountInFormatted": "20.0",
+                "amountOut": "50000000000",
+                "deadline": deadline
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let ni = NearIntentsClient::new(Some(&server.uri()), None, None).unwrap();
+    let dry_input = InboundSwapInput {
+        wallet_name: "watch-recv".into(),
+        network: WalletNetwork::Main,
+        allow_non_mainnet_mock: true,
+        from_asset: "eth:ETH".into(),
+        refund_address: "0x1111111111111111111111111111111111111111".into(),
+        amount_in: Some("20".into()),
+        amount_zec: None,
+        slippage_bps: 100,
+        min_expiry_secs: 180,
+        dry_run: true,
+        wait: false,
+        wait_timeout_secs: 5,
+        poll_interval: Duration::from_millis(10),
+        receiving_address: watch_ua.clone(),
+    };
+
+    let dry_res = execute_inbound_swap(&ni, &conn, &dry_input).await.unwrap();
+    assert!(dry_res.dry_run);
+    assert_eq!(dry_res.status, "DRY_RUN");
+    assert_eq!(dry_res.amount_in_atomic, "20000000000000000000");
+    assert_eq!(dry_res.expected_amount_out_zatoshis, 50_000_000_000);
+
+    // Dry run must NOT persist a row in ext_zecli_swaps
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM ext_zecli_swaps", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+
+    // Live inbound swap on watch-only wallet persists PENDING_DEPOSIT
+    let live_input = InboundSwapInput {
+        dry_run: false,
+        ..dry_input
+    };
+    let live_res = execute_inbound_swap(&ni, &conn, &live_input).await.unwrap();
+    assert_eq!(live_res.status, "PENDING_DEPOSIT");
+    assert_eq!(
+        live_res.deposit_address.as_deref(),
+        Some("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+    );
+    let count_after: i64 = conn
+        .query_row("SELECT count(*) FROM ext_zecli_swaps", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count_after, 1);
+}
+
+#[tokio::test]
+async fn inbound_swap_rejects_mismatched_quotes_same_asset_and_migrates_v0_1_table() {
+    let server = MockServer::start().await;
+    mount_tokens(&server).await;
+
+    let tmp = TempDir::new().unwrap();
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    // Simulate legacy v0.1 ext_zecli_swaps schema without bidirectional columns
+    conn.execute_batch(
+        r#"
+        CREATE TABLE ext_zecli_swaps (
+            deposit_address TEXT PRIMARY KEY NOT NULL,
+            txid TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            swap_type TEXT NOT NULL,
+            amount_in_zatoshis INTEGER NOT NULL,
+            destination_asset TEXT NOT NULL,
+            destination_address TEXT NOT NULL,
+            expected_amount_out TEXT NOT NULL,
+            refund_address TEXT NOT NULL,
+            deadline_iso TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        INSERT INTO ext_zecli_swaps VALUES (
+            't1legacy', 'tx1', 'near-intents-1click', 'EXACT_INPUT', 10000000,
+            'base:USDC', '0xdest', '5000000', 'u1ref', '2026-01-01T00:00:00Z',
+            'SUCCESS', 1, 1
+        );
+        "#,
+    )
+    .unwrap();
+    // Idempotent migration adds new columns cleanly
+    init_extension_tables(&conn).unwrap();
+    init_extension_tables(&conn).unwrap();
+    let (dir, origin): (String, String) = conn
+        .query_row(
+            "SELECT direction, origin_asset FROM ext_zecli_swaps WHERE deposit_address = 't1legacy'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(dir, "outbound");
+    assert_eq!(origin, "zec:ZEC");
+
+    let deadline = (Utc::now() + ChronoDuration::minutes(20)).to_rfc3339();
+    Mock::given(method("POST"))
+        .and(path("/v0/quote"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "quote": {
+                "depositAddress": "So11111111111111111111111111111111111111112",
+                "amountIn": "999999999999",
+                "amountOut": "100",
+                "deadline": deadline
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let ni = NearIntentsClient::new(Some(&server.uri()), None, None).unwrap();
+    let _ = tmp;
+
+    // 1. Same-asset ZEC -> ZEC rejected with Usage error
+    let same_asset = InboundSwapInput {
+        wallet_name: "w".into(),
+        network: WalletNetwork::Main,
+        allow_non_mainnet_mock: true,
+        from_asset: "zec:ZEC".into(),
+        refund_address: "u1refund".into(),
+        amount_in: Some("1".into()),
+        amount_zec: None,
+        slippage_bps: 100,
+        min_expiry_secs: 180,
+        dry_run: true,
+        wait: false,
+        wait_timeout_secs: 5,
+        poll_interval: Duration::from_millis(10),
+        receiving_address: "u1dest".into(),
+    };
+    assert_eq!(
+        execute_inbound_swap(&ni, &conn, &same_asset)
+            .await
+            .unwrap_err()
+            .exit_code(),
+        ExitCode::Usage
+    );
+
+    // 2. Mismatched EXACT_INPUT amountIn rejected with Network error
+    let bad_in = InboundSwapInput {
+        from_asset: "sol:SOL".into(),
+        amount_in: Some("1".into()),
+        ..same_asset.clone()
+    };
+    assert_eq!(
+        execute_inbound_swap(&ni, &conn, &bad_in)
+            .await
+            .unwrap_err()
+            .exit_code(),
+        ExitCode::Network
+    );
+
+    // 3. Deflated EXACT_OUTPUT ZEC amountOut rejected with Network error
+    let bad_out = InboundSwapInput {
+        from_asset: "btc:BTC".into(),
+        amount_in: None,
+        amount_zec: Some("1.0".into()),
+        ..same_asset
+    };
+    assert_eq!(
+        execute_inbound_swap(&ni, &conn, &bad_out)
+            .await
+            .unwrap_err()
+            .exit_code(),
+        ExitCode::Network
+    );
 }

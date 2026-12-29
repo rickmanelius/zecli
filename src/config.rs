@@ -1,7 +1,11 @@
 use crate::error::{Result, ZecliError};
+use crate::fs_security::{ensure_private_dir, reject_if_symlink, write_private_file_atomic};
+use crate::storage::lock::{LockKind, WalletLock};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use url::Url;
 
 pub const DEFAULT_MAINNET_LWD: &str = "https://zec.rocks:443";
@@ -167,4 +171,161 @@ pub fn validate_wallet_name(name: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Validate and deduplicate an ordered list of lightwalletd endpoints for a network.
+pub fn validate_lwd_endpoint_list<S: AsRef<str>>(
+    endpoints: &[S],
+    network: WalletNetwork,
+) -> Result<Vec<String>> {
+    let mut normalized = Vec::with_capacity(endpoints.len());
+    for raw in endpoints {
+        let trimmed = raw.as_ref().trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let validated = validate_lwd_url(trimmed, network)?.to_string();
+        if !normalized.iter().any(|existing| existing == &validated) {
+            normalized.push(validated);
+        }
+    }
+    Ok(normalized)
+}
+
+/// Resolve the ordered lightwalletd endpoint list according to strict explicit precedence:
+/// 1. Explicit CLI `--lwd` / `--lwd-fallback` flags (if any supplied)
+/// 2. Per-wallet configured endpoints (`lwd_url` + `lwd_fallbacks`)
+/// 3. Global `<data_dir>/config.json` endpoints for `network`
+/// 4. Built-in default endpoint for `network`
+pub fn resolve_lwd_endpoints(
+    cli_lwd: Option<&str>,
+    cli_fallbacks: &[String],
+    wallet_endpoints: &[String],
+    global_endpoints: &[String],
+    network: WalletNetwork,
+) -> Result<Vec<String>> {
+    let mut raw: Vec<String> = Vec::new();
+    if let Some(primary) = cli_lwd {
+        raw.push(primary.to_string());
+    }
+    raw.extend(cli_fallbacks.iter().cloned());
+
+    if raw.is_empty() && !wallet_endpoints.is_empty() {
+        raw.extend(wallet_endpoints.iter().cloned());
+    }
+    if raw.is_empty() && !global_endpoints.is_empty() {
+        raw.extend(global_endpoints.iter().cloned());
+    }
+    if raw.is_empty() {
+        let default = network.default_lwd_url().ok_or_else(|| {
+            ZecliError::Usage(format!(
+                "no default lightwalletd URL for {}; pass --lwd <url> or configure endpoints with `zecli config lwd set`",
+                network.as_str()
+            ))
+        })?;
+        raw.push(default.to_string());
+    }
+
+    let validated = validate_lwd_endpoint_list(&raw, network)?;
+    if validated.is_empty() {
+        return Err(ZecliError::Usage(format!(
+            "no valid lightwalletd endpoints configured for {}",
+            network.as_str()
+        )));
+    }
+    Ok(validated)
+}
+
+/// Non-secret global zecli configuration stored in `<data_dir>/config.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GlobalConfig {
+    pub version: u8,
+    #[serde(default)]
+    pub lwd_endpoints: BTreeMap<String, Vec<String>>,
+}
+
+impl Default for GlobalConfig {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            lwd_endpoints: BTreeMap::new(),
+        }
+    }
+}
+
+impl GlobalConfig {
+    pub fn config_path(data_dir: &Path) -> PathBuf {
+        data_dir.join("config.json")
+    }
+
+    fn lock_path(data_dir: &Path) -> PathBuf {
+        data_dir.join("config.json.lock")
+    }
+
+    pub fn load(data_dir: &Path) -> Result<Self> {
+        let path = Self::config_path(data_dir);
+        reject_if_symlink(&path)?;
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read(&path).map_err(|e| {
+            ZecliError::Storage(format!(
+                "failed to read global config '{}': {e}",
+                path.display()
+            ))
+        })?;
+        serde_json::from_slice(&raw)
+            .map_err(|e| ZecliError::Storage(format!("corrupted global config: {e}")))
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<()> {
+        ensure_private_dir(data_dir)?;
+        let path = Self::config_path(data_dir);
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| ZecliError::Storage(format!("failed to serialize global config: {e}")))?;
+        write_private_file_atomic(&path, &bytes)
+    }
+
+    pub fn with_exclusive_lock<F, T>(data_dir: &Path, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut Self) -> Result<T>,
+    {
+        ensure_private_dir(data_dir)?;
+        let _lock = WalletLock::acquire(
+            &Self::lock_path(data_dir),
+            LockKind::Exclusive,
+            Duration::from_secs(5),
+        )?;
+        let mut cfg = Self::load(data_dir)?;
+        let result = f(&mut cfg)?;
+        cfg.save(data_dir)?;
+        Ok(result)
+    }
+
+    pub fn endpoints_for(&self, network: WalletNetwork) -> Vec<String> {
+        self.lwd_endpoints
+            .get(network.as_str())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_endpoints<S: AsRef<str>>(
+        &mut self,
+        network: WalletNetwork,
+        endpoints: &[S],
+    ) -> Result<Vec<String>> {
+        let validated = validate_lwd_endpoint_list(endpoints, network)?;
+        if validated.is_empty() {
+            return Err(ZecliError::Usage(
+                "provide at least one valid lightwalletd endpoint URL".into(),
+            ));
+        }
+        self.lwd_endpoints
+            .insert(network.as_str().to_string(), validated.clone());
+        Ok(validated)
+    }
+
+    pub fn clear_endpoints(&mut self, network: WalletNetwork) {
+        self.lwd_endpoints.remove(network.as_str());
+    }
 }

@@ -158,3 +158,23 @@ fn rejects_symlinked_wallet_dir_and_enforces_0700_and_0600_permissions() {
         & 0o777;
     assert_eq!(file_mode, 0o600);
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_enforces_protected_owner_only_dacls_on_dirs_and_vault_files() {
+    use zecli::fs_security::verify_windows_owner_only_dacl;
+
+    let tmp = TempDir::new().unwrap();
+    let secure_dir = tmp.path().join("wallets").join("nested");
+    ensure_private_dir(&secure_dir).unwrap();
+    reject_if_symlink(&secure_dir).unwrap();
+    verify_windows_owner_only_dacl(&tmp.path().join("wallets")).unwrap();
+    verify_windows_owner_only_dacl(&secure_dir).unwrap();
+
+    let secret_file = secure_dir.join("wallet.vault");
+    write_private_file_atomic(&secret_file, b"ciphertext").unwrap();
+    verify_windows_owner_only_dacl(&secret_file).unwrap();
+
+    tighten_private_file(&secret_file).unwrap();
+    verify_windows_owner_only_dacl(&secret_file).unwrap();
+}

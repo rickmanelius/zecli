@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: rickmanelius.zecli
+PackageVersion: 0.2.0
+PackageLocale: en-US
+Publisher: Rick Manelius
+PublisherUrl: https://github.com/rickmanelius
+PublisherSupportUrl: https://github.com/rickmanelius/zecli/issues
+PackageName: zecli
+PackageUrl: https://github.com/rickmanelius/zecli
+License: MIT
+LicenseUrl: https://github.com/rickmanelius/zecli/blob/main/LICENSE
+ShortDescription: Cross-platform headless Zcash utility CLI with encrypted local wallets and Near Intents swaps
+Tags:
+  - zcash
+  - wallet
+  - cli
+  - privacy
+  - crypto
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

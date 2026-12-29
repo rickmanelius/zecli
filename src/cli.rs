@@ -21,9 +21,22 @@ pub struct Cli {
     #[arg(long, global = true, env = "ZECLI_LWD")]
     pub lwd: Option<String>,
 
+    /// Additional ordered fallback lightwalletd server URLs (repeatable or comma-separated).
+    #[arg(
+        long = "lwd-fallback",
+        global = true,
+        env = "ZECLI_LWD_FALLBACKS",
+        value_delimiter = ','
+    )]
+    pub lwd_fallbacks: Vec<String>,
+
     /// Route lightwalletd and Near Intents traffic through a SOCKS5h/Tor proxy (e.g. socks5h://127.0.0.1:9050).
     #[arg(long, global = true, env = "ZECLI_PROXY")]
     pub proxy: Option<String>,
+
+    /// Route lightwalletd and Near Intents traffic through the embedded Arti Tor client (requires `--features embedded-tor`).
+    #[arg(long, global = true, env = "ZECLI_TOR", conflicts_with = "proxy")]
+    pub tor: bool,
 
     /// Override the zecli local data directory.
     #[arg(long, global = true, env = "ZECLI_DATA_DIR")]
@@ -109,7 +122,12 @@ pub enum Command {
         #[command(subcommand)]
         command: PolicyCommand,
     },
-    /// Outbound cross-chain swaps via Near Intents 1Click (decoupled from core Zcash commands).
+    /// Configure global or per-wallet settings such as ordered lightwalletd fallback endpoints.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    /// Bidirectional cross-chain swaps via Near Intents 1Click (decoupled from core Zcash commands).
     Swap {
         #[command(subcommand)]
         command: SwapCommand,
@@ -148,6 +166,26 @@ pub enum WalletCommand {
         /// Read the recovery phrase from a single line on stdin (non-interactive automation).
         #[arg(long)]
         phrase_stdin: bool,
+    },
+    /// Import a Unified Full Viewing Key (UFVK) as a watch-only wallet with zero spending authority.
+    ImportUfvk {
+        /// Unique wallet name.
+        name: String,
+        /// Target Zcash network.
+        #[arg(long, value_enum, default_value_t = WalletNetwork::Main)]
+        network: WalletNetwork,
+        /// Credential storage mode.
+        #[arg(long, value_enum, default_value_t = AuthMode::Keychain)]
+        auth_mode: AuthMode,
+        /// Optional wallet birthday block height to speed up initial scan.
+        #[arg(long)]
+        birthday: Option<u32>,
+        /// Read the UFVK from a single line on stdin (non-interactive automation).
+        #[arg(long, conflicts_with = "ufvk_file")]
+        ufvk_stdin: bool,
+        /// Read the UFVK from a non-symlinked file (first non-empty line).
+        #[arg(long, conflicts_with = "ufvk_stdin")]
+        ufvk_file: Option<PathBuf>,
     },
     /// List all registered wallets.
     List,
@@ -199,6 +237,40 @@ pub enum PolicyCommand {
     Clear,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Manage ordered lightwalletd primary and fallback endpoints (global or per-wallet via --wallet).
+    Lwd {
+        #[command(subcommand)]
+        command: LwdConfigCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LwdConfigCommand {
+    /// Show configured lightwalletd endpoints globally and for any targeted wallet.
+    Show {
+        /// Optional network filter when displaying global endpoints.
+        #[arg(long, value_enum)]
+        network: Option<WalletNetwork>,
+    },
+    /// Set an ordered list of lightwalletd endpoints (pass --wallet <name> for per-wallet scope, or --network for global scope).
+    Set {
+        /// Target Zcash network for global endpoints (ignored when --wallet is passed).
+        #[arg(long, value_enum, default_value_t = WalletNetwork::Main)]
+        network: WalletNetwork,
+        /// Ordered list of lightwalletd URLs (primary first, followed by fallbacks).
+        #[arg(required = true)]
+        endpoints: Vec<String>,
+    },
+    /// Clear configured lightwalletd endpoints (pass --wallet <name> for per-wallet scope, or --network for global scope).
+    Clear {
+        /// Target Zcash network for global endpoints (ignored when --wallet is passed).
+        #[arg(long, value_enum, default_value_t = WalletNetwork::Main)]
+        network: WalletNetwork,
+    },
+}
+
 #[derive(Debug, Args, Clone)]
 pub struct NearIntentsCommonArgs {
     /// Override the Near Intents 1Click API base URL (allows local mock testing).
@@ -212,9 +284,9 @@ pub struct NearIntentsCommonArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum SwapCommand {
-    /// List supported destination tokens from Near Intents 1Click.
+    /// List supported tokens from Near Intents 1Click.
     Tokens {
-        /// Optional chain filter (e.g. base, eth, sol, arb).
+        /// Optional chain filter (e.g. base, eth, sol, btc, arb).
         #[arg(long)]
         chain: Option<String>,
         /// Optional symbol filter (e.g. USDC).
@@ -223,34 +295,83 @@ pub enum SwapCommand {
         #[command(flatten)]
         api: NearIntentsCommonArgs,
     },
-    /// Request a dry-run Near Intents outbound swap quote without broadcasting.
+    /// Request a dry-run Near Intents swap quote (outbound ZEC -> external via --to-asset, or inbound external -> ZEC via --from-asset).
     Quote {
-        /// Destination token identifier (e.g. base:USDC or raw 1Click assetId).
-        #[arg(long)]
-        to_asset: String,
-        /// Destination recipient address on target chain.
-        #[arg(long)]
-        to: String,
-        /// Exact ZEC amount to spend (EXACT_INPUT).
+        /// Outbound destination token identifier (e.g. base:USDC or raw 1Click assetId).
         #[arg(
             long,
-            conflicts_with = "amount_out",
-            required_unless_present = "amount_out"
+            conflicts_with_all = ["from_asset", "refund_to", "amount_in"],
+            required_unless_present = "from_asset"
         )]
+        to_asset: Option<String>,
+        /// Outbound destination recipient address on target chain.
+        #[arg(long, conflicts_with = "from_asset")]
+        to: Option<String>,
+        /// Inbound origin token identifier on an external chain (e.g. base:USDC, eth:ETH, sol:SOL, btc:BTC).
+        #[arg(
+            long,
+            conflicts_with_all = ["to_asset", "to", "amount_out"],
+            required_unless_present = "to_asset"
+        )]
+        from_asset: Option<String>,
+        /// External-chain refund address for inbound swaps.
+        #[arg(long, conflicts_with = "to_asset")]
+        refund_to: Option<String>,
+        /// Exact external-chain token amount to send for an inbound swap (EXACT_INPUT).
+        #[arg(long, conflicts_with_all = ["amount_zec", "amount_out", "to_asset"])]
+        amount_in: Option<String>,
+        /// Exact ZEC amount (EXACT_INPUT for outbound swaps, or EXACT_OUTPUT for inbound swaps).
+        #[arg(long, conflicts_with_all = ["amount_in", "amount_out"])]
         amount_zec: Option<String>,
-        /// Exact destination token amount to receive (EXACT_OUTPUT, e.g. 10 for 10 USDC).
+        /// Exact destination token amount to receive for an outbound swap (EXACT_OUTPUT, e.g. 10 for 10 USDC).
+        #[arg(long, conflicts_with_all = ["amount_in", "amount_zec", "from_asset"])]
+        amount_out: Option<String>,
+        /// Slippage tolerance in basis points (default: 100 = 1%).
+        #[arg(long, default_value_t = 100)]
+        slippage_bps: u32,
+        /// Use an isolated fresh ephemeral transparent address for outbound refundTo instead of unified Orchard.
+        #[arg(long)]
+        transparent_refund: bool,
+        #[command(flatten)]
+        api: NearIntentsCommonArgs,
+    },
+    /// Acquire shielded ZEC directly from an external chain (Base, Ethereum, Solana, Bitcoin) via Near Intents 1Click.
+    Receive {
+        /// Origin token identifier on an external chain (e.g. base:USDC, eth:ETH, sol:SOL, btc:BTC).
+        #[arg(long)]
+        from_asset: String,
+        /// External-chain refund address on the origin chain if the swap expires or fails.
+        #[arg(long)]
+        refund_to: String,
+        /// Exact external-chain token amount to deposit (EXACT_INPUT).
         #[arg(
             long,
             conflicts_with = "amount_zec",
             required_unless_present = "amount_zec"
         )]
-        amount_out: Option<String>,
+        amount_in: Option<String>,
+        /// Exact shielded ZEC amount to receive (EXACT_OUTPUT).
+        #[arg(
+            long,
+            conflicts_with = "amount_in",
+            required_unless_present = "amount_in"
+        )]
+        amount_zec: Option<String>,
         /// Slippage tolerance in basis points (default: 100 = 1%).
         #[arg(long, default_value_t = 100)]
         slippage_bps: u32,
-        /// Use an isolated fresh ephemeral transparent address for refundTo instead of unified Orchard.
+        /// Minimum remaining quote validity in seconds before returning a live deposit address (default: 180).
+        #[arg(long, default_value_t = 180)]
+        min_expiry_secs: u64,
+        /// Preview inbound quote without generating or persisting a live deposit address.
         #[arg(long)]
-        transparent_refund: bool,
+        dry_run: bool,
+        /// Poll swap status until settled, refunded, or timeout.
+        #[arg(long)]
+        wait: bool,
+        /// Maximum seconds to wait when --wait is set.
+        #[arg(long, default_value_t = 600)]
+        wait_timeout_secs: u64,
         #[command(flatten)]
         api: NearIntentsCommonArgs,
     },

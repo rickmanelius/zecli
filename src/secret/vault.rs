@@ -20,6 +20,7 @@ pub struct WalletSecrets {
     mnemonic: String,
     db_key: [u8; 32],
     birthday_height: u32,
+    watch_only: bool,
 }
 
 impl std::fmt::Debug for WalletSecrets {
@@ -28,6 +29,7 @@ impl std::fmt::Debug for WalletSecrets {
             .field("mnemonic", &"[REDACTED]")
             .field("db_key", &"[REDACTED]")
             .field("birthday_height", &self.birthday_height)
+            .field("watch_only", &self.watch_only)
             .finish()
     }
 }
@@ -38,11 +40,34 @@ impl WalletSecrets {
             mnemonic,
             db_key,
             birthday_height,
+            watch_only: false,
+        }
+    }
+
+    pub fn new_watch_only(db_key: [u8; 32], birthday_height: u32) -> Self {
+        Self {
+            mnemonic: String::new(),
+            db_key,
+            birthday_height,
+            watch_only: true,
         }
     }
 
     pub fn mnemonic(&self) -> &str {
         &self.mnemonic
+    }
+
+    pub fn is_watch_only(&self) -> bool {
+        self.watch_only
+    }
+
+    pub fn spending_mnemonic(&self, wallet_name: &str) -> Result<&str> {
+        if self.watch_only || self.mnemonic.trim().is_empty() {
+            return Err(ZecliError::Usage(format!(
+                "wallet '{wallet_name}' is watch-only (UFVK-only) and has no spending authority"
+            )));
+        }
+        Ok(&self.mnemonic)
     }
 
     pub fn db_key(&self) -> &[u8; 32] {
@@ -60,9 +85,12 @@ impl WalletSecrets {
 
 #[derive(Serialize, Deserialize)]
 struct PlaintextPayload {
+    #[serde(default)]
     mnemonic: String,
     db_key_hex: String,
     birthday_height: u32,
+    #[serde(default)]
+    watch_only: bool,
 }
 
 impl Drop for PlaintextPayload {
@@ -70,6 +98,7 @@ impl Drop for PlaintextPayload {
         self.mnemonic.zeroize();
         self.db_key_hex.zeroize();
         self.birthday_height.zeroize();
+        self.watch_only.zeroize();
     }
 }
 
@@ -117,6 +146,7 @@ fn encrypt_payload(
         mnemonic: secrets.mnemonic.clone(),
         db_key_hex: hex::encode(secrets.db_key),
         birthday_height: secrets.birthday_height,
+        watch_only: secrets.watch_only,
     };
     let plaintext = Zeroizing::new(
         serde_json::to_vec(&payload_obj)
@@ -199,11 +229,18 @@ fn decrypt_payload(wallet_name: &str, vault: &VaultFile, key: &[u8; 32]) -> Resu
     let mut db_key = [0u8; 32];
     db_key.copy_from_slice(&db_key_vec);
 
-    Ok(WalletSecrets::new(
-        payload_obj.mnemonic.clone(),
-        db_key,
-        payload_obj.birthday_height,
-    ))
+    if payload_obj.watch_only {
+        Ok(WalletSecrets::new_watch_only(
+            db_key,
+            payload_obj.birthday_height,
+        ))
+    } else {
+        Ok(WalletSecrets::new(
+            payload_obj.mnemonic.clone(),
+            db_key,
+            payload_obj.birthday_height,
+        ))
+    }
 }
 
 pub fn seal_with_key(

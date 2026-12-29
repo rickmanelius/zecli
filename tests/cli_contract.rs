@@ -29,6 +29,23 @@ fn parses_all_primary_subcommands_with_json_flag() {
             "petty",
             "--phrase-stdin",
         ],
+        &[
+            "zecli",
+            "--json",
+            "wallet",
+            "import-ufvk",
+            "auditor",
+            "--ufvk-stdin",
+        ],
+        &[
+            "zecli",
+            "--json",
+            "wallet",
+            "import-ufvk",
+            "auditor",
+            "--ufvk-file",
+            "/tmp/auditor.ufvk",
+        ],
         &["zecli", "--json", "wallet", "list"],
         &["zecli", "--json", "wallet", "default", "petty"],
         &["zecli", "--json", "wallet", "rename", "petty", "agent-ops"],
@@ -63,6 +80,37 @@ fn parses_all_primary_subcommands_with_json_flag() {
             "0.50",
         ],
         &["zecli", "--json", "policy", "clear"],
+        &["zecli", "--json", "config", "lwd", "show"],
+        &[
+            "zecli",
+            "--json",
+            "config",
+            "lwd",
+            "set",
+            "--network",
+            "main",
+            "https://zec.rocks:443",
+            "https://na.zec.rocks:443",
+        ],
+        &[
+            "zecli",
+            "--json",
+            "config",
+            "lwd",
+            "clear",
+            "--network",
+            "main",
+        ],
+        &[
+            "zecli",
+            "--json",
+            "--lwd",
+            "https://zec.rocks:443",
+            "--lwd-fallback",
+            "https://na.zec.rocks:443",
+            "--tor",
+            "sync",
+        ],
         &[
             "zecli", "--json", "swap", "tokens", "--chain", "base", "--symbol", "USDC",
         ],
@@ -77,6 +125,31 @@ fn parses_all_primary_subcommands_with_json_flag() {
             "0xabc",
             "--amount-out",
             "10",
+        ],
+        &[
+            "zecli",
+            "--json",
+            "swap",
+            "quote",
+            "--from-asset",
+            "base:USDC",
+            "--refund-to",
+            "0xabc",
+            "--amount-in",
+            "25",
+        ],
+        &[
+            "zecli",
+            "--json",
+            "swap",
+            "receive",
+            "--from-asset",
+            "base:USDC",
+            "--refund-to",
+            "0xabc",
+            "--amount-in",
+            "25",
+            "--dry-run",
         ],
         &[
             "zecli",
@@ -240,9 +313,15 @@ fn validates_lwd_proxy_and_wallet_name_rules() {
 
 #[test]
 fn non_tty_json_invocation_never_hangs_and_emits_pure_single_document_json() {
+    let tmp = tempfile::TempDir::new().unwrap();
     let mut cmd = Command::cargo_bin("zecli").expect("binary builds");
     let output = cmd
-        .args(["--json", "balance"])
+        .args([
+            "--data-dir",
+            tmp.path().to_str().unwrap(),
+            "--json",
+            "balance",
+        ])
         .write_stdin("")
         .output()
         .expect("runs binary");
@@ -268,4 +347,74 @@ fn readme_and_agents_md_state_petty_cash_100_dollar_warning() {
     let agents = std::fs::read_to_string("AGENTS.md").expect("AGENTS.md exists");
     assert!(readme.contains("$100") && readme.to_lowercase().contains("petty-cash"));
     assert!(agents.contains("$100") && agents.to_lowercase().contains("petty-cash"));
+}
+
+#[test]
+fn cli_config_lwd_set_show_clear_round_trips_json() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dir = tmp.path().to_str().unwrap();
+
+    let set_out = Command::cargo_bin("zecli")
+        .unwrap()
+        .args([
+            "--data-dir",
+            dir,
+            "--json",
+            "config",
+            "lwd",
+            "set",
+            "--network",
+            "main",
+            "https://zec.rocks:443",
+            "https://na.zec.rocks:443",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(set_out.status.code(), Some(0));
+    let set_json: Value = serde_json::from_slice(&set_out.stdout).unwrap();
+    assert_eq!(set_json["ok"], true);
+    assert_eq!(set_json["data"]["scope"], "global");
+    assert_eq!(set_json["data"]["endpoints"].as_array().unwrap().len(), 2);
+
+    let show_out = Command::cargo_bin("zecli")
+        .unwrap()
+        .args([
+            "--data-dir",
+            dir,
+            "--json",
+            "config",
+            "lwd",
+            "show",
+            "--network",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(show_out.status.code(), Some(0));
+    let show_json: Value = serde_json::from_slice(&show_out.stdout).unwrap();
+    assert_eq!(show_json["ok"], true);
+    assert_eq!(show_json["data"]["global"]["main"][0], "https://zec.rocks/");
+    assert_eq!(
+        show_json["data"]["global"]["main"][1],
+        "https://na.zec.rocks/"
+    );
+
+    let clear_out = Command::cargo_bin("zecli")
+        .unwrap()
+        .args([
+            "--data-dir",
+            dir,
+            "--json",
+            "config",
+            "lwd",
+            "clear",
+            "--network",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(clear_out.status.code(), Some(0));
+    let clear_json: Value = serde_json::from_slice(&clear_out.stdout).unwrap();
+    assert_eq!(clear_json["ok"], true);
+    assert_eq!(clear_json["data"]["cleared"], true);
 }

@@ -14,11 +14,16 @@ pub mod swap;
 pub mod sync;
 pub mod wallet;
 
-use crate::cli::{Cli, Command, PolicyCommand, SwapCommand, WalletCommand};
-use crate::config::{resolve_data_dir, validate_lwd_url};
+use crate::cli::{
+    Cli, Command, ConfigCommand, LwdConfigCommand, PolicyCommand, SwapCommand, WalletCommand,
+};
+use crate::config::{
+    GlobalConfig, resolve_data_dir, resolve_lwd_endpoints, validate_lwd_endpoint_list,
+};
 use crate::error::{ExitCode, Result, ZecliError};
 use crate::output::{
-    format_zatoshis, parse_zec_to_zatoshis, render_json_error, render_json_success,
+    JsonMeta, format_zatoshis, parse_zec_to_zatoshis, render_json_error, render_json_success,
+    render_json_success_with_meta,
 };
 use crate::policy::rules::{WalletPolicy, clear_policy, load_policy, save_policy};
 use crate::secret::headless::CredentialInputs;
@@ -34,26 +39,35 @@ use crate::storage::db::open_encrypted_connection;
 use crate::storage::index::WalletIndex;
 use crate::storage::lock::LockKind;
 use crate::swap::SwapProvider;
-use crate::swap::executor::{OutboundSwapInput, execute_outbound_swap};
+use crate::swap::executor::{
+    InboundSwapInput, InboundSwapResult, OutboundSwapInput, OutboundSwapResult,
+    execute_inbound_swap, execute_outbound_swap,
+};
 use crate::swap::near_intents::NearIntentsClient;
-use crate::sync::lwd::{LwdClient, connect_verified_lwd};
+use crate::sync::lwd::{ConnectedLwdMeta, LwdClient, connect_verified_lwd_with_fallback};
 use crate::sync::scanner::validate_wire_height;
-use crate::sync::{read_wallet_balance, read_wallet_status, sync_wallet_from_lwd};
+use crate::sync::tor::NetworkTransport;
+use crate::sync::{read_wallet_balance, read_wallet_status, sync_wallet_from_lwd_endpoints};
 use crate::wallet::address::{
     WalletAddressOutput, derive_ephemeral_transparent_address, derive_new_shielded_address,
     get_default_shielded_address, get_transparent_address, parse_address,
 };
 use crate::wallet::history::{get_transaction, list_transactions};
 use crate::wallet::lifecycle::{
-    create_wallet_with_treestate, delete_wallet, import_wallet_with_treestate, open_wallet,
-    read_recovery_details, rename_wallet,
+    create_wallet_with_options, delete_wallet, import_ufvk_wallet_with_options,
+    import_wallet_with_options, open_wallet, read_recovery_details, rename_wallet,
 };
-use crate::wallet::recovery::{display_recovery_alternate_screen, read_mnemonic_from_reader};
+use crate::wallet::recovery::{
+    display_recovery_alternate_screen, read_mnemonic_from_reader, read_ufvk_from_file,
+    read_ufvk_from_reader,
+};
 use clap::Parser;
 use serde::Serialize;
 use std::ffi::OsString;
 use std::io::IsTerminal;
+use std::path::Path;
 use std::time::Duration;
+use zcash_client_backend::data_api::WalletRead;
 
 /// Run zecli from an argument vector and return a deterministic exit code.
 pub async fn run_from_args<I, T>(args: I) -> ExitCode
@@ -92,10 +106,38 @@ where
 }
 
 fn emit_output<T: Serialize>(json: bool, payload: &T, human: &str) {
+    emit_output_with_meta(json, payload, None, human);
+}
+
+fn emit_output_with_meta<T: Serialize>(
+    json: bool,
+    payload: &T,
+    meta: Option<JsonMeta>,
+    human: &str,
+) {
     if json {
-        println!("{}", render_json_success(payload));
+        println!("{}", render_json_success_with_meta(payload, meta));
     } else {
         println!("{human}");
+    }
+}
+
+fn meta_from_lwd(lwd: &ConnectedLwdMeta) -> JsonMeta {
+    JsonMeta {
+        lwd_endpoint: Some(lwd.endpoint.clone()),
+        lwd_fallback_used: Some(lwd.fallback_used),
+        transport: Some(lwd.transport.to_string()),
+    }
+}
+
+fn meta_from_transport(transport: &NetworkTransport) -> Option<JsonMeta> {
+    match transport {
+        NetworkTransport::Direct => None,
+        _ => Some(JsonMeta {
+            lwd_endpoint: None,
+            lwd_fallback_used: None,
+            transport: Some(transport.label().to_string()),
+        }),
     }
 }
 
@@ -111,27 +153,32 @@ fn emit_error(err: &ZecliError, json: bool) {
     }
 }
 
-fn resolve_lwd_for_wallet(
-    cli_override: Option<&str>,
-    entry_override: Option<&str>,
+fn resolve_endpoints_for_network(
+    data_dir: &Path,
+    cli_lwd: Option<&str>,
+    cli_fallbacks: &[String],
+    wallet_endpoints: &[String],
     network: config::WalletNetwork,
-) -> Result<String> {
-    let raw = cli_override
-        .or(entry_override)
-        .or_else(|| network.default_lwd_url())
-        .ok_or_else(|| {
-            ZecliError::Usage(format!(
-                "no default lightwalletd URL for {}; pass --lwd <url>",
-                network.as_str()
-            ))
-        })?;
-    let validated = validate_lwd_url(raw, network)?;
-    Ok(validated.to_string())
+) -> Result<Vec<String>> {
+    let global_cfg = GlobalConfig::load(data_dir)?;
+    let global_endpoints = global_cfg.endpoints_for(network);
+    resolve_lwd_endpoints(
+        cli_lwd,
+        cli_fallbacks,
+        wallet_endpoints,
+        &global_endpoints,
+        network,
+    )
 }
 
 async fn dispatch(cli: Cli) -> Result<()> {
     let json = cli.json;
     let data_dir = resolve_data_dir(cli.data_dir.as_ref())?;
+    if cli.tor && !NetworkTransport::embedded_tor_compiled() {
+        return Err(ZecliError::Usage(
+            "embedded Tor (--tor) requires building zecli with `--features embedded-tor` (or use `--proxy socks5h://127.0.0.1:9050` with an external Tor daemon)".into(),
+        ));
+    }
     let cred_store = OsKeyringStore;
     let cred_inputs = CredentialInputs::from_cli(cli.password_file, cli.password_stdin);
 
@@ -145,22 +192,32 @@ async fn dispatch(cli: Cli) -> Result<()> {
             } => {
                 // Fetch live chain tip & TreeState from verified lightwalletd when creating a new
                 // mainnet/testnet wallet without an explicit --birthday, so first sync scans only new blocks.
-                let (resolved_birthday, treestate) = match birthday {
-                    Some(h) => (Some(h), None),
+                let (resolved_birthday, treestate, lwd_meta) = match birthday {
+                    Some(h) => (Some(h), None, None),
                     None if network != config::WalletNetwork::Regtest => {
-                        let lwd_url = resolve_lwd_for_wallet(cli.lwd.as_deref(), None, network)?;
-                        let (mut client, _) =
-                            connect_verified_lwd(&lwd_url, network, cli.proxy.as_deref()).await?;
+                        let transport =
+                            NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir)
+                                .await?;
+                        let endpoints = resolve_endpoints_for_network(
+                            &data_dir,
+                            cli.lwd.as_deref(),
+                            &cli.lwd_fallbacks,
+                            &[],
+                            network,
+                        )?;
+                        let (mut client, _, meta) =
+                            connect_verified_lwd_with_fallback(&endpoints, network, 0, &transport)
+                                .await?;
                         let tip = validate_wire_height(client.get_latest_block().await?.height)?;
                         let bday = tip.saturating_sub(10).max(1);
                         let ts = client
                             .get_tree_state(u64::from(bday.saturating_sub(1)))
                             .await?;
-                        (Some(bday), Some(ts))
+                        (Some(bday), Some(ts), Some(meta_from_lwd(&meta)))
                     }
-                    None => (None, None),
+                    None => (None, None, None),
                 };
-                let summary = create_wallet_with_treestate(
+                let summary = create_wallet_with_options(
                     &data_dir,
                     &name,
                     network,
@@ -168,11 +225,12 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     resolved_birthday,
                     treestate,
                     cli.lwd,
+                    cli.lwd_fallbacks,
                     &cred_store,
                     &cred_inputs,
                 )?;
                 if json {
-                    println!("{}", render_json_success(&summary));
+                    println!("{}", render_json_success_with_meta(&summary, lwd_meta));
                 } else {
                     println!(
                         "Created wallet '{}' ({}, auth: {}, birthday: {})\nDefault shielded address: {}",
@@ -224,24 +282,34 @@ async fn dispatch(cli: Cli) -> Result<()> {
                         "non-interactive import requires --phrase-stdin".into(),
                     ));
                 };
-                let treestate = if let Some(bday) = birthday
+                let (treestate, lwd_meta) = if let Some(bday) = birthday
                     && network != config::WalletNetwork::Regtest
                 {
-                    if let Ok(lwd_url) = resolve_lwd_for_wallet(cli.lwd.as_deref(), None, network)
-                        && let Ok((mut client, _)) =
-                            connect_verified_lwd(&lwd_url, network, cli.proxy.as_deref()).await
+                    if let Ok(transport) =
+                        NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir).await
+                        && let Ok(endpoints) = resolve_endpoints_for_network(
+                            &data_dir,
+                            cli.lwd.as_deref(),
+                            &cli.lwd_fallbacks,
+                            &[],
+                            network,
+                        )
+                        && let Ok((mut client, _, meta)) =
+                            connect_verified_lwd_with_fallback(&endpoints, network, 0, &transport)
+                                .await
                     {
-                        client
+                        let ts = client
                             .get_tree_state(u64::from(bday.saturating_sub(1)))
                             .await
-                            .ok()
+                            .ok();
+                        (ts, Some(meta_from_lwd(&meta)))
                     } else {
-                        None
+                        (None, None)
                     }
                 } else {
-                    None
+                    (None, None)
                 };
-                let summary = import_wallet_with_treestate(
+                let summary = import_wallet_with_options(
                     &data_dir,
                     &name,
                     &phrase,
@@ -250,6 +318,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     birthday,
                     treestate,
                     cli.lwd,
+                    cli.lwd_fallbacks,
                     &cred_store,
                     &cred_inputs,
                 )?;
@@ -260,7 +329,80 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     summary.birthday_height,
                     summary.default_address
                 );
-                emit_output(json, &summary, &human);
+                emit_output_with_meta(json, &summary, lwd_meta, &human);
+            }
+            WalletCommand::ImportUfvk {
+                name,
+                network,
+                auth_mode,
+                birthday,
+                ufvk_stdin,
+                ufvk_file,
+            } => {
+                let ufvk = if let Some(ref path) = ufvk_file {
+                    read_ufvk_from_file(path)?
+                } else if ufvk_stdin {
+                    let stdin = std::io::stdin();
+                    let mut locked = stdin.lock();
+                    read_ufvk_from_reader(&mut locked)?
+                } else if std::io::stdin().is_terminal() {
+                    let key =
+                        rpassword::prompt_password("Unified Full Viewing Key (uview...): ")
+                            .map_err(|e| ZecliError::Usage(format!("failed to read UFVK: {e}")))?;
+                    zeroize::Zeroizing::new(key)
+                } else {
+                    return Err(ZecliError::Usage(
+                        "non-interactive UFVK import requires --ufvk-stdin or --ufvk-file".into(),
+                    ));
+                };
+                let (treestate, lwd_meta) = if let Some(bday) = birthday
+                    && network != config::WalletNetwork::Regtest
+                {
+                    if let Ok(transport) =
+                        NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir).await
+                        && let Ok(endpoints) = resolve_endpoints_for_network(
+                            &data_dir,
+                            cli.lwd.as_deref(),
+                            &cli.lwd_fallbacks,
+                            &[],
+                            network,
+                        )
+                        && let Ok((mut client, _, meta)) =
+                            connect_verified_lwd_with_fallback(&endpoints, network, 0, &transport)
+                                .await
+                    {
+                        let ts = client
+                            .get_tree_state(u64::from(bday.saturating_sub(1)))
+                            .await
+                            .ok();
+                        (ts, Some(meta_from_lwd(&meta)))
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+                let summary = import_ufvk_wallet_with_options(
+                    &data_dir,
+                    &name,
+                    &ufvk,
+                    network,
+                    auth_mode,
+                    birthday,
+                    treestate,
+                    cli.lwd,
+                    cli.lwd_fallbacks,
+                    &cred_store,
+                    &cred_inputs,
+                )?;
+                let human = format!(
+                    "Imported watch-only wallet '{}' ({}, birthday: {})\nDefault shielded address: {}",
+                    summary.name,
+                    summary.network.as_str(),
+                    summary.birthday_height,
+                    summary.default_address
+                );
+                emit_output_with_meta(json, &summary, lwd_meta, &human);
             }
             WalletCommand::List => {
                 let idx = WalletIndex::load(&data_dir)?;
@@ -271,8 +413,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
                         .iter()
                         .map(|w| {
                             let mark = if w.is_default { "*" } else { " " };
+                            let role = if w.watch_only { ", watch-only" } else { "" };
                             format!(
-                                "{mark} {} ({}, auth: {})",
+                                "{mark} {} ({}, auth: {}{role})",
                                 w.name,
                                 w.network.as_str(),
                                 w.auth_mode.as_str()
@@ -347,7 +490,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
             } else {
                 vec![idx.resolve(cli.wallet.as_deref())?.name.clone()]
             };
+            let transport =
+                NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir).await?;
             let mut results = Vec::new();
+            let mut last_meta: Option<JsonMeta> = None;
             for name in targets {
                 let mut opened = open_wallet(
                     &data_dir,
@@ -356,35 +502,40 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     &cred_store,
                     &cred_inputs,
                 )?;
-                let lwd_url = resolve_lwd_for_wallet(
+                let wallet_eps = opened.entry.configured_lwd_endpoints();
+                let endpoints = resolve_endpoints_for_network(
+                    &data_dir,
                     cli.lwd.as_deref(),
-                    opened.entry.lwd_url.as_deref(),
+                    &cli.lwd_fallbacks,
+                    &wallet_eps,
                     opened.entry.network,
                 )?;
-                let st = sync_wallet_from_lwd(
+                let (st, meta) = sync_wallet_from_lwd_endpoints(
                     &opened.entry.name,
                     opened.entry.network,
                     opened.secrets.birthday_height(),
-                    &lwd_url,
-                    cli.proxy.as_deref(),
+                    &endpoints,
+                    &transport,
                     &mut opened.db,
                 )
                 .await?;
+                last_meta = Some(meta_from_lwd(&meta));
                 results.push(st);
             }
             let human = results
                 .iter()
                 .map(|r| {
                     format!(
-                        "Synced '{}' ({}): height {:?}",
+                        "Synced '{}' ({}): height {:?} via {}",
                         r.wallet,
                         r.network.as_str(),
-                        r.synced_height
+                        r.synced_height,
+                        r.lwd_endpoint.as_deref().unwrap_or("unknown")
                     )
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            emit_output(json, &results, &human);
+            emit_output_with_meta(json, &results, last_meta, &human);
         }
         Command::Status => {
             let opened = open_wallet(
@@ -400,8 +551,13 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 opened.secrets.birthday_height(),
                 &opened.db,
             )?;
+            let role = if opened.is_watch_only() {
+                " [watch-only]"
+            } else {
+                ""
+            };
             let human = format!(
-                "Wallet: {} ({})\nBirthday: {}\nSynced height: {:?}\nChain tip: {:?}",
+                "Wallet: {} ({}){role}\nBirthday: {}\nSynced height: {:?}\nChain tip: {:?}",
                 status.wallet,
                 status.network.as_str(),
                 status.birthday_height,
@@ -419,8 +575,13 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 &cred_inputs,
             )?;
             let bal = read_wallet_balance(&opened.entry.name, opened.entry.network, &opened.db)?;
+            let role = if opened.is_watch_only() {
+                " [watch-only]"
+            } else {
+                ""
+            };
             let human = format!(
-                "Wallet: {} ({})\nSpendable:   {} {}\nPending:     {} {}\nTransparent: {} {}\nTotal:       {} {}",
+                "Wallet: {} ({}){role}\nSpendable:   {} {}\nPending:     {} {}\nTransparent: {} {}\nTotal:       {} {}",
                 bal.wallet,
                 bal.network.as_str(),
                 bal.spendable,
@@ -499,14 +660,33 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 &cred_store,
                 &cred_inputs,
             )?;
+            opened.ensure_spending_capable("send funds")?;
             let bal = read_wallet_balance(&opened.entry.name, opened.entry.network, &opened.db)?;
-            let lwd_url = resolve_lwd_for_wallet(
+            let transport =
+                NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir).await?;
+            let wallet_eps = opened.entry.configured_lwd_endpoints();
+            let endpoints = resolve_endpoints_for_network(
+                &data_dir,
                 cli.lwd.as_deref(),
-                opened.entry.lwd_url.as_deref(),
+                &cli.lwd_fallbacks,
+                &wallet_eps,
                 opened.entry.network,
             )?;
-            let (mut client, _info) =
-                connect_verified_lwd(&lwd_url, opened.entry.network, cli.proxy.as_deref()).await?;
+            let local_tip = opened
+                .db
+                .chain_height()
+                .map_err(|e| {
+                    ZecliError::Storage(format!("failed to read local chain height: {e}"))
+                })?
+                .map(u32::from)
+                .unwrap_or(0);
+            let (mut client, _info, lwd_meta) = connect_verified_lwd_with_fallback(
+                &endpoints,
+                opened.entry.network,
+                local_tip,
+                &transport,
+            )
+            .await?;
             let tip = validate_wire_height(client.get_latest_block().await?.height)?;
 
             let send_amount = if max_amount {
@@ -539,6 +719,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 min_target,
                 ZIP317_MIN_FEE_ZATOSHIS,
             )?;
+            let json_meta = Some(meta_from_lwd(&lwd_meta));
 
             if dry_run {
                 let human = format!(
@@ -553,11 +734,12 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     preview.network.unit_symbol(),
                     preview.expiry_height
                 );
-                emit_output(json, &preview, &human);
+                emit_output_with_meta(json, &preview, json_meta, &human);
             } else {
+                let mnemonic = opened.secrets.spending_mnemonic(&opened.entry.name)?;
                 let (txid, raw_tx) = build_and_sign_orchard_transaction(
                     &mut opened.db,
-                    opened.secrets.mnemonic(),
+                    mnemonic,
                     &to,
                     preview.amount_zat,
                     memo.as_deref(),
@@ -583,7 +765,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     preview.network.unit_symbol(),
                     result.recipient
                 );
-                emit_output(json, &result, &human);
+                emit_output_with_meta(json, &result, json_meta, &human);
             }
         }
         Command::Shield { dry_run } => {
@@ -594,6 +776,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 &cred_store,
                 &cred_inputs,
             )?;
+            opened.ensure_spending_capable("shield transparent funds")?;
             let bal = read_wallet_balance(&opened.entry.name, opened.entry.network, &opened.db)?;
             if bal.transparent_zat <= ZIP317_MIN_FEE_ZATOSHIS {
                 return Err(ZecliError::Usage(format!(
@@ -621,21 +804,43 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     ),
                 );
             } else {
-                let lwd_url = resolve_lwd_for_wallet(
+                let transport =
+                    NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir).await?;
+                let wallet_eps = opened.entry.configured_lwd_endpoints();
+                let endpoints = resolve_endpoints_for_network(
+                    &data_dir,
                     cli.lwd.as_deref(),
-                    opened.entry.lwd_url.as_deref(),
+                    &cli.lwd_fallbacks,
+                    &wallet_eps,
                     opened.entry.network,
                 )?;
-                let (mut client, _) =
-                    connect_verified_lwd(&lwd_url, opened.entry.network, cli.proxy.as_deref())
-                        .await?;
+                let local_tip = opened
+                    .db
+                    .chain_height()
+                    .map_err(|e| {
+                        ZecliError::Storage(format!("failed to read local chain height: {e}"))
+                    })?
+                    .map(u32::from)
+                    .unwrap_or(0);
+                let (mut client, _, lwd_meta) = connect_verified_lwd_with_fallback(
+                    &endpoints,
+                    opened.entry.network,
+                    local_tip,
+                    &transport,
+                )
+                .await?;
                 let tip = validate_wire_height(client.get_latest_block().await?.height)?;
                 let min_target = bal
                     .synced_height
                     .unwrap_or_else(|| opened.secrets.birthday_height());
                 let expiry =
                     sync::scanner::compute_bounded_expiry_height(u64::from(tip), min_target)?;
-                let mnemonic = zeroize::Zeroizing::new(opened.secrets.mnemonic().to_string());
+                let mnemonic = zeroize::Zeroizing::new(
+                    opened
+                        .secrets
+                        .spending_mnemonic(&opened.entry.name)?
+                        .to_string(),
+                );
                 let signed = build_and_sign_shielding_transactions(
                     &mut opened.db,
                     &mnemonic,
@@ -651,9 +856,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     "shielded_txids": txids,
                     "dry_run": false,
                 });
-                emit_output(
+                emit_output_with_meta(
                     json,
                     &payload,
+                    Some(meta_from_lwd(&lwd_meta)),
                     &format!(
                         "Broadcasted {} shielding transaction(s): {}",
                         txids.len(),
@@ -804,11 +1010,124 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 );
             }
         },
+        Command::Config { command } => match command {
+            ConfigCommand::Lwd { command } => match command {
+                LwdConfigCommand::Show { network } => {
+                    let global_cfg = GlobalConfig::load(&data_dir)?;
+                    let idx = WalletIndex::load(&data_dir)?;
+                    let wallet_scope = if let Some(ref wname) = cli.wallet {
+                        let entry = idx.resolve(Some(wname))?;
+                        Some(serde_json::json!({
+                            "wallet": entry.name,
+                            "network": entry.network,
+                            "endpoints": entry.configured_lwd_endpoints(),
+                        }))
+                    } else {
+                        None
+                    };
+                    let global_map = if let Some(net) = network {
+                        serde_json::json!({ net.as_str(): global_cfg.endpoints_for(net) })
+                    } else {
+                        serde_json::json!(global_cfg.lwd_endpoints)
+                    };
+                    let payload = serde_json::json!({
+                        "global": global_map,
+                        "wallet": wallet_scope,
+                    });
+                    let human = format!(
+                        "Global lightwalletd endpoints: {}\nWallet override: {}",
+                        payload["global"], payload["wallet"]
+                    );
+                    emit_output(json, &payload, &human);
+                }
+                LwdConfigCommand::Set { network, endpoints } => {
+                    if let Some(ref wname) = cli.wallet {
+                        let saved = WalletIndex::with_exclusive_lock(&data_dir, |idx| {
+                            let target_net = idx.resolve(Some(wname))?.network;
+                            let validated = validate_lwd_endpoint_list(&endpoints, target_net)?;
+                            if validated.is_empty() {
+                                return Err(ZecliError::Usage(
+                                    "provide at least one valid lightwalletd endpoint URL".into(),
+                                ));
+                            }
+                            idx.set_lwd_endpoints(wname, validated.clone())?;
+                            Ok(validated)
+                        })?;
+                        let payload = serde_json::json!({
+                            "scope": "wallet",
+                            "wallet": wname,
+                            "endpoints": saved,
+                        });
+                        emit_output(
+                            json,
+                            &payload,
+                            &format!(
+                                "Updated lightwalletd endpoints for wallet '{wname}': {}",
+                                saved.join(", ")
+                            ),
+                        );
+                    } else {
+                        let saved = GlobalConfig::with_exclusive_lock(&data_dir, |cfg| {
+                            cfg.set_endpoints(network, &endpoints)
+                        })?;
+                        let payload = serde_json::json!({
+                            "scope": "global",
+                            "network": network,
+                            "endpoints": saved,
+                        });
+                        emit_output(
+                            json,
+                            &payload,
+                            &format!(
+                                "Updated global {} lightwalletd endpoints: {}",
+                                network.as_str(),
+                                saved.join(", ")
+                            ),
+                        );
+                    }
+                }
+                LwdConfigCommand::Clear { network } => {
+                    if let Some(ref wname) = cli.wallet {
+                        WalletIndex::with_exclusive_lock(&data_dir, |idx| {
+                            idx.set_lwd_endpoints(wname, Vec::new())
+                        })?;
+                        emit_output(
+                            json,
+                            &serde_json::json!({
+                                "scope": "wallet",
+                                "wallet": wname,
+                                "cleared": true,
+                            }),
+                            &format!("Cleared lightwalletd endpoints for wallet '{wname}'."),
+                        );
+                    } else {
+                        GlobalConfig::with_exclusive_lock(&data_dir, |cfg| {
+                            cfg.clear_endpoints(network);
+                            Ok(())
+                        })?;
+                        emit_output(
+                            json,
+                            &serde_json::json!({
+                                "scope": "global",
+                                "network": network,
+                                "cleared": true,
+                            }),
+                            &format!(
+                                "Cleared global {} lightwalletd endpoints.",
+                                network.as_str()
+                            ),
+                        );
+                    }
+                }
+            },
+        },
         Command::Swap { command } => match command {
             SwapCommand::Tokens { chain, symbol, api } => {
-                let ni = NearIntentsClient::new(
+                let transport =
+                    NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir).await?;
+                let ni = NearIntentsClient::with_transport(
                     api.one_click_url.as_deref(),
-                    cli.proxy.as_deref(),
+                    &transport,
                     api.near_intents_jwt_file.as_deref(),
                 )?;
                 let mut tokens = ni.list_tokens().await?;
@@ -828,50 +1147,152 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                emit_output(json, &tokens, &human);
+                emit_output_with_meta(json, &tokens, meta_from_transport(&transport), &human);
             }
             SwapCommand::Quote {
                 to_asset,
                 to,
+                from_asset,
+                refund_to,
+                amount_in,
                 amount_zec,
                 amount_out,
                 slippage_bps,
                 transparent_refund,
                 api,
             } => {
-                let res = run_swap_flow(
+                let transport =
+                    NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir).await?;
+                if let Some(from_asset_spec) = from_asset {
+                    let refund_addr = refund_to.ok_or_else(|| {
+                        ZecliError::Usage(
+                            "inbound swap quote (--from-asset) requires --refund-to <external-address>".into(),
+                        )
+                    })?;
+                    let res = run_inbound_swap_flow(
+                        &data_dir,
+                        cli.wallet.as_deref(),
+                        &transport,
+                        &cred_store,
+                        &cred_inputs,
+                        InboundSwapFlowParams {
+                            from_asset: from_asset_spec,
+                            refund_to: refund_addr,
+                            amount_in,
+                            amount_zec,
+                            slippage_bps,
+                            min_expiry_secs: 180,
+                            dry_run: true,
+                            wait: false,
+                            wait_timeout_secs: 0,
+                            api,
+                        },
+                    )
+                    .await?;
+                    let human = format!(
+                        "Inbound swap quote ({})\nOrigin: {} ({} atomic)\nExpected shielded ZEC: {} ZEC\nReceiving address: {}\nDeadline: {}",
+                        res.provider,
+                        res.origin_asset,
+                        res.amount_in_atomic,
+                        res.expected_amount_out_zec,
+                        res.receiving_address,
+                        res.deadline_iso
+                    );
+                    emit_output_with_meta(json, &res, meta_from_transport(&transport), &human);
+                } else {
+                    let to_asset_spec = to_asset.ok_or_else(|| {
+                        ZecliError::Usage(
+                            "specify --to-asset (outbound) or --from-asset (inbound)".into(),
+                        )
+                    })?;
+                    let dest_addr = to.ok_or_else(|| {
+                        ZecliError::Usage(
+                            "outbound swap quote (--to-asset) requires --to <destination-address>"
+                                .into(),
+                        )
+                    })?;
+                    let (res, lwd_meta) = run_swap_flow(
+                        &data_dir,
+                        cli.wallet.as_deref(),
+                        cli.lwd.as_deref(),
+                        &cli.lwd_fallbacks,
+                        &transport,
+                        &cred_store,
+                        &cred_inputs,
+                        SwapFlowParams {
+                            to_asset: to_asset_spec,
+                            to: dest_addr,
+                            amount_zec,
+                            amount_out,
+                            max_zec: None,
+                            slippage_bps,
+                            min_expiry_secs: 180,
+                            dry_run: true,
+                            wait: false,
+                            wait_timeout_secs: 0,
+                            transparent_refund,
+                            api,
+                        },
+                    )
+                    .await?;
+                    let human = format!(
+                        "Swap quote ({})\nZEC input: {} ZEC\nDestination: {} -> {}\nExpected out (atomic): {}\nDeadline: {}",
+                        res.provider,
+                        res.amount_in_zec,
+                        res.destination_asset,
+                        res.destination_address,
+                        res.expected_amount_out_atomic,
+                        res.deadline_iso
+                    );
+                    emit_output_with_meta(json, &res, Some(meta_from_lwd(&lwd_meta)), &human);
+                }
+            }
+            SwapCommand::Receive {
+                from_asset,
+                refund_to,
+                amount_in,
+                amount_zec,
+                slippage_bps,
+                min_expiry_secs,
+                dry_run,
+                wait,
+                wait_timeout_secs,
+                api,
+            } => {
+                let transport =
+                    NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir).await?;
+                let res = run_inbound_swap_flow(
                     &data_dir,
                     cli.wallet.as_deref(),
-                    cli.lwd.as_deref(),
-                    cli.proxy.as_deref(),
+                    &transport,
                     &cred_store,
                     &cred_inputs,
-                    SwapFlowParams {
-                        to_asset,
-                        to,
+                    InboundSwapFlowParams {
+                        from_asset,
+                        refund_to,
+                        amount_in,
                         amount_zec,
-                        amount_out,
-                        max_zec: None,
                         slippage_bps,
-                        min_expiry_secs: 180,
-                        dry_run: true,
-                        wait: false,
-                        wait_timeout_secs: 0,
-                        transparent_refund,
+                        min_expiry_secs,
+                        dry_run,
+                        wait,
+                        wait_timeout_secs,
                         api,
                     },
                 )
                 .await?;
                 let human = format!(
-                    "Swap quote ({})\nZEC input: {} ZEC\nDestination: {} -> {}\nExpected out (atomic): {}\nDeadline: {}",
+                    "Inbound swap ({}) status: {}\nOrigin: {} ({} atomic)\nDeposit address: {:?}\nReceiving shielded ZEC address: {}\nExpected ZEC out: {} ZEC\nDeadline: {}",
                     res.provider,
-                    res.amount_in_zec,
-                    res.destination_asset,
-                    res.destination_address,
-                    res.expected_amount_out_atomic,
+                    res.status,
+                    res.origin_asset,
+                    res.amount_in_atomic,
+                    res.deposit_address,
+                    res.receiving_address,
+                    res.expected_amount_out_zec,
                     res.deadline_iso
                 );
-                emit_output(json, &res, &human);
+                emit_output_with_meta(json, &res, meta_from_transport(&transport), &human);
             }
             SwapCommand::Send {
                 to_asset,
@@ -887,11 +1308,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 transparent_refund,
                 api,
             } => {
-                let res = run_swap_flow(
+                let transport =
+                    NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir).await?;
+                let (res, lwd_meta) = run_swap_flow(
                     &data_dir,
                     cli.wallet.as_deref(),
                     cli.lwd.as_deref(),
-                    cli.proxy.as_deref(),
+                    &cli.lwd_fallbacks,
+                    &transport,
                     &cred_store,
                     &cred_inputs,
                     SwapFlowParams {
@@ -914,15 +1338,17 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     "Swap ({}) status: {}\nZEC input: {} ZEC\nDeposit address: {:?}\nTxid: {:?}",
                     res.provider, res.status, res.amount_in_zec, res.deposit_address, res.txid
                 );
-                emit_output(json, &res, &human);
+                emit_output_with_meta(json, &res, Some(meta_from_lwd(&lwd_meta)), &human);
             }
             SwapCommand::Status {
                 deposit_address,
                 api,
             } => {
-                let ni = NearIntentsClient::new(
+                let transport =
+                    NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir).await?;
+                let ni = NearIntentsClient::with_transport(
                     api.one_click_url.as_deref(),
-                    cli.proxy.as_deref(),
+                    &transport,
                     api.near_intents_jwt_file.as_deref(),
                 )?;
                 let st = ni.get_status(&deposit_address).await?;
@@ -930,7 +1356,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     "Deposit address: {}\nStatus: {}\nDestination tx: {:?}",
                     st.deposit_address, st.status, st.destination_tx_hash
                 );
-                emit_output(json, &st, &human);
+                emit_output_with_meta(json, &st, meta_from_transport(&transport), &human);
             }
         },
     }
@@ -953,15 +1379,17 @@ struct SwapFlowParams {
     api: cli::NearIntentsCommonArgs,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_swap_flow(
-    data_dir: &std::path::Path,
+    data_dir: &Path,
     wallet_name: Option<&str>,
     lwd_override: Option<&str>,
-    proxy: Option<&str>,
+    lwd_fallbacks: &[String],
+    transport: &NetworkTransport,
     cred_store: &dyn secret::keychain::CredentialStore,
     cred_inputs: &CredentialInputs,
     params: SwapFlowParams,
-) -> Result<swap::executor::OutboundSwapResult> {
+) -> Result<(OutboundSwapResult, ConnectedLwdMeta)> {
     let mut opened = open_wallet(
         data_dir,
         wallet_name,
@@ -969,24 +1397,36 @@ async fn run_swap_flow(
         cred_store,
         cred_inputs,
     )?;
+    opened.ensure_spending_capable("execute outbound swaps")?;
     let refund_address = if params.transparent_refund {
         derive_ephemeral_transparent_address(&mut opened.db)?
     } else {
         derive_new_shielded_address(&mut opened.db)?
     };
-    let ni = NearIntentsClient::new(
+    let ni = NearIntentsClient::with_transport(
         params.api.one_click_url.as_deref(),
-        proxy,
+        transport,
         params.api.near_intents_jwt_file.as_deref(),
     )?;
     let bal = read_wallet_balance(&opened.entry.name, opened.entry.network, &opened.db)?;
     let conn = open_encrypted_connection(&opened.paths.db_path, opened.secrets.db_key())?;
-    let lwd_url = resolve_lwd_for_wallet(
+    let wallet_eps = opened.entry.configured_lwd_endpoints();
+    let endpoints = resolve_endpoints_for_network(
+        data_dir,
         lwd_override,
-        opened.entry.lwd_url.as_deref(),
+        lwd_fallbacks,
+        &wallet_eps,
         opened.entry.network,
     )?;
-    let (mut lwd, _) = connect_verified_lwd(&lwd_url, opened.entry.network, proxy).await?;
+    let local_tip = opened
+        .db
+        .chain_height()
+        .map_err(|e| ZecliError::Storage(format!("failed to read local chain height: {e}")))?
+        .map(u32::from)
+        .unwrap_or(0);
+    let (mut lwd, _, lwd_meta) =
+        connect_verified_lwd_with_fallback(&endpoints, opened.entry.network, local_tip, transport)
+            .await?;
     let tip = validate_wire_height(lwd.get_latest_block().await?.height)?;
 
     let input = OutboundSwapInput {
@@ -1006,8 +1446,13 @@ async fn run_swap_flow(
         poll_interval: Duration::from_secs(5),
         refund_address,
     };
-    let mnemonic = zeroize::Zeroizing::new(opened.secrets.mnemonic().to_string());
-    execute_outbound_swap(
+    let mnemonic = zeroize::Zeroizing::new(
+        opened
+            .secrets
+            .spending_mnemonic(&opened.entry.name)?
+            .to_string(),
+    );
+    let result = execute_outbound_swap(
         &ni,
         &mut lwd,
         &conn,
@@ -1028,5 +1473,63 @@ async fn run_swap_flow(
             )
         },
     )
-    .await
+    .await?;
+    Ok((result, lwd_meta))
+}
+
+struct InboundSwapFlowParams {
+    from_asset: String,
+    refund_to: String,
+    amount_in: Option<String>,
+    amount_zec: Option<String>,
+    slippage_bps: u32,
+    min_expiry_secs: u64,
+    dry_run: bool,
+    wait: bool,
+    wait_timeout_secs: u64,
+    api: cli::NearIntentsCommonArgs,
+}
+
+async fn run_inbound_swap_flow(
+    data_dir: &Path,
+    wallet_name: Option<&str>,
+    transport: &NetworkTransport,
+    cred_store: &dyn secret::keychain::CredentialStore,
+    cred_inputs: &CredentialInputs,
+    params: InboundSwapFlowParams,
+) -> Result<InboundSwapResult> {
+    let mut opened = open_wallet(
+        data_dir,
+        wallet_name,
+        LockKind::Exclusive,
+        cred_store,
+        cred_inputs,
+    )?;
+    // Derive a fresh diversified shielded receiving address for every inbound swap (works on
+    // both standard and watch-only UFVK wallets with zero spending authority required).
+    let receiving_address = derive_new_shielded_address(&mut opened.db)?;
+    let ni = NearIntentsClient::with_transport(
+        params.api.one_click_url.as_deref(),
+        transport,
+        params.api.near_intents_jwt_file.as_deref(),
+    )?;
+    let conn = open_encrypted_connection(&opened.paths.db_path, opened.secrets.db_key())?;
+
+    let input = InboundSwapInput {
+        wallet_name: opened.entry.name.clone(),
+        network: opened.entry.network,
+        allow_non_mainnet_mock: ni.is_custom_mock_url(),
+        from_asset: params.from_asset,
+        refund_address: params.refund_to,
+        amount_in: params.amount_in,
+        amount_zec: params.amount_zec,
+        slippage_bps: params.slippage_bps,
+        min_expiry_secs: params.min_expiry_secs,
+        dry_run: params.dry_run,
+        wait: params.wait,
+        wait_timeout_secs: params.wait_timeout_secs,
+        poll_interval: Duration::from_secs(5),
+        receiving_address,
+    };
+    execute_inbound_swap(&ni, &conn, &input).await
 }

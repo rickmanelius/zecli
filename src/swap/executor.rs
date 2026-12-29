@@ -6,7 +6,9 @@ use crate::send::builder::{
     SendAmount, SendPlanInput, ZIP317_MIN_FEE_ZATOSHIS, build_send_preview,
 };
 use crate::swap::near_intents::{decimal_to_atomic_string, resolve_token};
-use crate::swap::{SwapProvider, SwapQuoteRequest, SwapStatusResponse, SwapType};
+use crate::swap::{
+    SwapDirection, SwapProvider, SwapQuoteRequest, SwapStatusResponse, SwapToken, SwapType,
+};
 use crate::sync::lwd::LwdClient;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{Connection, params};
@@ -14,6 +16,57 @@ use serde::Serialize;
 use std::time::{Duration, Instant};
 
 pub const PRE_BROADCAST_MIN_EXPIRY_SECS: i64 = 30;
+
+fn find_zec_token(tokens: &[SwapToken]) -> Result<&SwapToken> {
+    tokens
+        .iter()
+        .find(|t| t.symbol.eq_ignore_ascii_case("ZEC") && t.blockchain.eq_ignore_ascii_case("zec"))
+        .or_else(|| tokens.iter().find(|t| t.symbol.eq_ignore_ascii_case("ZEC")))
+        .ok_or_else(|| {
+            ZecliError::Network("Near Intents token list did not include ZEC asset".into())
+        })
+}
+
+#[derive(Debug, Clone)]
+pub struct InboundSwapInput {
+    pub wallet_name: String,
+    pub network: WalletNetwork,
+    pub allow_non_mainnet_mock: bool,
+    pub from_asset: String,
+    pub refund_address: String,
+    pub amount_in: Option<String>,
+    pub amount_zec: Option<String>,
+    pub slippage_bps: u32,
+    pub min_expiry_secs: u64,
+    pub dry_run: bool,
+    pub wait: bool,
+    pub wait_timeout_secs: u64,
+    pub poll_interval: Duration,
+    /// Fresh diversified shielded Unified Address derived from the target zecli wallet.
+    pub receiving_address: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InboundSwapResult {
+    pub provider: &'static str,
+    pub direction: SwapDirection,
+    pub dry_run: bool,
+    pub swap_type: SwapType,
+    pub origin_asset: String,
+    pub destination_asset: String,
+    pub deposit_address: Option<String>,
+    pub receiving_address: String,
+    pub refund_address: String,
+    pub amount_in_atomic: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount_in_formatted: Option<String>,
+    pub expected_amount_out_zatoshis: u64,
+    pub expected_amount_out_zec: String,
+    pub deadline_iso: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination_tx_hash: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct OutboundSwapInput {
@@ -107,13 +160,7 @@ where
     }
 
     let tokens = provider.list_tokens().await?;
-    let origin_zec = tokens
-        .iter()
-        .find(|t| t.symbol.eq_ignore_ascii_case("ZEC") && t.blockchain.eq_ignore_ascii_case("zec"))
-        .or_else(|| tokens.iter().find(|t| t.symbol.eq_ignore_ascii_case("ZEC")))
-        .ok_or_else(|| {
-            ZecliError::Network("Near Intents token list did not include ZEC origin asset".into())
-        })?;
+    let origin_zec = find_zec_token(&tokens)?;
     let dest_token = resolve_token(&tokens, &input.to_asset)?;
 
     let (swap_type, amount_atomic, requested_in_zat, requested_out_atomic) =
@@ -156,14 +203,20 @@ where
         })
         .await?;
 
+    let quote_amount_in_zat = quote.amount_in_zatoshis.ok_or_else(|| {
+        ZecliError::Network(format!(
+            "Near Intents quote amountIn '{}' overflows ZEC u64 zatoshis",
+            quote.amount_in_atomic
+        ))
+    })?;
+
     // Strict quote amount validation against user intent to prevent malicious/compromised
     // quote responses from draining the wallet or under-delivering output (CWE-20).
     if let Some(expected_in) = requested_in_zat
-        && quote.amount_in_zatoshis != expected_in
+        && quote_amount_in_zat != expected_in
     {
         return Err(ZecliError::Network(format!(
-            "Near Intents quote amountIn ({} zat) does not match requested EXACT_INPUT ({expected_in} zat); aborting before signing",
-            quote.amount_in_zatoshis
+            "Near Intents quote amountIn ({quote_amount_in_zat} zat) does not match requested EXACT_INPUT ({expected_in} zat); aborting before signing"
         )));
     }
     if let Some(expected_out) = requested_out_atomic {
@@ -186,13 +239,13 @@ where
     // Check optional --max-zec slippage ceiling before signing.
     if let Some(ref max_zec_str) = input.max_zec {
         let max_zat = parse_zec_to_zatoshis(max_zec_str)?;
-        if quote.amount_in_zatoshis > max_zat {
+        if quote_amount_in_zat > max_zat {
             return Err(ZecliError::Policy {
                 rule: "max_zec".into(),
                 limit: format!("{} ZEC", format_zatoshis(max_zat)),
                 attempted: format!(
                     "{} ZEC (quoted input)",
-                    format_zatoshis(quote.amount_in_zatoshis)
+                    format_zatoshis(quote_amount_in_zat)
                 ),
             });
         }
@@ -221,7 +274,7 @@ where
         wallet_name: input.wallet_name.clone(),
         network: input.network,
         recipient: deposit_for_validation.clone(),
-        amount: SendAmount::Exact(quote.amount_in_zatoshis),
+        amount: SendAmount::Exact(quote_amount_in_zat),
         memo: None,
         dry_run: input.dry_run,
         policy_destination_override: Some(policy_dest_label.clone()),
@@ -245,8 +298,8 @@ where
             destination_address: input.destination_address.clone(),
             deposit_address: quote.deposit_address,
             refund_address: input.refund_address.clone(),
-            amount_in_zatoshis: quote.amount_in_zatoshis,
-            amount_in_zec: format_zatoshis(quote.amount_in_zatoshis),
+            amount_in_zatoshis: quote_amount_in_zat,
+            amount_in_zec: format_zatoshis(quote_amount_in_zat),
             fee_zatoshis: preview.fee_zat,
             fee_zec: preview.fee_zec,
             expected_amount_out_atomic: quote.amount_out_atomic,
@@ -264,11 +317,8 @@ where
     })?;
 
     // Build and sign shielded Orchard transaction to the fresh one-time deposit address.
-    let (txid, raw_tx_bytes) = build_signed_tx(
-        &deposit_address,
-        quote.amount_in_zatoshis,
-        preview.expiry_height,
-    )?;
+    let (txid, raw_tx_bytes) =
+        build_signed_tx(&deposit_address, quote_amount_in_zat, preview.expiry_height)?;
 
     // Re-check quote expiry right before broadcast (covers slow Orchard proving).
     verify_quote_expiry_margin(
@@ -292,18 +342,24 @@ where
     let dest_label = format!("{}:{}", dest_token.blockchain, dest_token.symbol);
     record_swap_row(
         conn,
-        &deposit_address,
-        &broadcast.txid,
-        provider.provider_name(),
-        swap_type,
-        quote.amount_in_zatoshis,
-        &dest_label,
-        &input.destination_address,
-        &quote.amount_out_atomic,
-        &input.refund_address,
-        &quote.deadline_iso,
-        "SUBMITTED",
-        now_ts,
+        SwapRowRecord {
+            deposit_address: &deposit_address,
+            txid: &broadcast.txid,
+            provider: provider.provider_name(),
+            direction: SwapDirection::Outbound,
+            swap_type,
+            origin_asset: "zec:ZEC",
+            amount_in_atomic: &quote.amount_in_atomic,
+            amount_in_zatoshis: quote_amount_in_zat,
+            destination_asset: &dest_label,
+            destination_address: &input.destination_address,
+            expected_amount_out: &quote.amount_out_atomic,
+            expected_amount_out_zatoshis: None,
+            refund_address: &input.refund_address,
+            deadline_iso: &quote.deadline_iso,
+            status: "SUBMITTED",
+            now_ts,
+        },
     )?;
 
     // Best-effort /v0/deposit/submit notification: a transient HTTP failure AFTER ZEC broadcast
@@ -324,7 +380,7 @@ where
             provider,
             conn,
             &deposit_address,
-            &broadcast.txid,
+            Some(&broadcast.txid),
             Duration::from_secs(input.wait_timeout_secs),
             input.poll_interval,
         )
@@ -342,8 +398,8 @@ where
         destination_address: input.destination_address.clone(),
         deposit_address: Some(deposit_address),
         refund_address: input.refund_address.clone(),
-        amount_in_zatoshis: quote.amount_in_zatoshis,
-        amount_in_zec: format_zatoshis(quote.amount_in_zatoshis),
+        amount_in_zatoshis: quote_amount_in_zat,
+        amount_in_zec: format_zatoshis(quote_amount_in_zat),
         fee_zatoshis: preview.fee_zat,
         fee_zec: preview.fee_zec,
         expected_amount_out_atomic: quote.amount_out_atomic,
@@ -356,16 +412,229 @@ where
     })
 }
 
+/// Execute an inbound Near Intents swap (external-chain asset -> shielded ZEC in this wallet).
+/// Generates a one-time external-chain deposit address tied to a fresh diversified shielded
+/// receiving address in the wallet, persists tracking in `ext_zecli_swaps`, and optionally polls
+/// until settlement.
+pub async fn execute_inbound_swap(
+    provider: &dyn SwapProvider,
+    conn: &Connection,
+    input: &InboundSwapInput,
+) -> Result<InboundSwapResult> {
+    if input.network != WalletNetwork::Main && !input.allow_non_mainnet_mock {
+        return Err(ZecliError::Usage(format!(
+            "Near Intents 1Click operates on mainnet only (wallet '{}' is bound to {}); pass --1click-url for local mock testing",
+            input.wallet_name,
+            input.network.as_str()
+        )));
+    }
+    if input.refund_address.trim().is_empty() {
+        return Err(ZecliError::Usage(
+            "inbound swap requires a non-empty external-chain --refund-to address".into(),
+        ));
+    }
+
+    let tokens = provider.list_tokens().await?;
+    let dest_zec = find_zec_token(&tokens)?;
+    let origin_token = resolve_token(&tokens, &input.from_asset)?;
+    if origin_token.asset_id == dest_zec.asset_id {
+        return Err(ZecliError::Usage(
+            "inbound swap origin asset cannot be ZEC; supply an external-chain asset such as base:USDC, eth:ETH, sol:SOL, or btc:BTC".into(),
+        ));
+    }
+
+    let (swap_type, amount_atomic, requested_in_atomic, requested_out_zat) =
+        match (&input.amount_in, &input.amount_zec) {
+            (Some(in_str), None) => {
+                let atomic = decimal_to_atomic_string(in_str, origin_token.decimals)?;
+                let atomic_u128: u128 = atomic
+                    .parse()
+                    .map_err(|_| ZecliError::Usage("origin atomic amount overflows u128".into()))?;
+                (SwapType::ExactInput, atomic, Some(atomic_u128), None)
+            }
+            (None, Some(zec_str)) => {
+                let zat = parse_zec_to_zatoshis(zec_str)?;
+                if zat == 0 {
+                    return Err(ZecliError::Usage(
+                        "swap ZEC output amount must be greater than zero".into(),
+                    ));
+                }
+                (SwapType::ExactOutput, zat.to_string(), None, Some(zat))
+            }
+            _ => {
+                return Err(ZecliError::Usage(
+                    "specify exactly one of --amount-in or --amount-zec".into(),
+                ));
+            }
+        };
+
+    let deadline_iso = (Utc::now() + ChronoDuration::minutes(30)).to_rfc3339();
+    let quote = provider
+        .request_quote(SwapQuoteRequest {
+            dry: input.dry_run,
+            swap_type,
+            slippage_tolerance_bps: input.slippage_bps,
+            origin_asset: origin_token.asset_id.clone(),
+            destination_asset: dest_zec.asset_id.clone(),
+            amount_atomic,
+            recipient: input.receiving_address.clone(),
+            refund_to: input.refund_address.trim().to_string(),
+            deadline_iso,
+        })
+        .await?;
+
+    let quoted_in: u128 = quote.amount_in_atomic.parse().map_err(|_| {
+        ZecliError::Network(format!(
+            "Near Intents inbound quote returned invalid atomic amountIn '{}'",
+            quote.amount_in_atomic
+        ))
+    })?;
+    let expected_out_zat: u64 = quote.amount_out_atomic.parse().map_err(|_| {
+        ZecliError::Network(format!(
+            "Near Intents inbound quote returned invalid atomic ZEC amountOut '{}'",
+            quote.amount_out_atomic
+        ))
+    })?;
+    if expected_out_zat == 0 {
+        return Err(ZecliError::Network(
+            "Near Intents inbound quote returned zero ZEC output".into(),
+        ));
+    }
+
+    if let Some(expected_in) = requested_in_atomic
+        && quoted_in != expected_in
+    {
+        return Err(ZecliError::Network(format!(
+            "Near Intents inbound quote amountIn ({quoted_in}) does not match requested EXACT_INPUT ({expected_in})"
+        )));
+    }
+    if let Some(expected_out) = requested_out_zat {
+        let bps_keep = 10_000u128.saturating_sub(u128::from(input.slippage_bps.min(10_000)));
+        let min_acceptable_out = u128::from(expected_out).saturating_mul(bps_keep) / 10_000u128;
+        if u128::from(expected_out_zat) < min_acceptable_out {
+            return Err(ZecliError::Network(format!(
+                "Near Intents inbound quote ZEC output ({expected_out_zat} zat) is below requested EXACT_OUTPUT floor ({min_acceptable_out} zat)"
+            )));
+        }
+    }
+
+    let origin_label = format!("{}:{}", origin_token.blockchain, origin_token.symbol);
+
+    if input.dry_run {
+        return Ok(InboundSwapResult {
+            provider: provider.provider_name(),
+            direction: SwapDirection::Inbound,
+            dry_run: true,
+            swap_type,
+            origin_asset: origin_label,
+            destination_asset: "zec:ZEC".into(),
+            deposit_address: quote.deposit_address,
+            receiving_address: input.receiving_address.clone(),
+            refund_address: input.refund_address.trim().to_string(),
+            amount_in_atomic: quote.amount_in_atomic,
+            amount_in_formatted: quote.amount_in_formatted,
+            expected_amount_out_zatoshis: expected_out_zat,
+            expected_amount_out_zec: format_zatoshis(expected_out_zat),
+            deadline_iso: quote.deadline_iso,
+            status: "DRY_RUN".into(),
+            destination_tx_hash: None,
+        });
+    }
+
+    verify_quote_expiry_margin(
+        &quote.deadline_iso,
+        Utc::now(),
+        i64::try_from(input.min_expiry_secs).unwrap_or(180),
+    )?;
+
+    let deposit_address = quote
+        .deposit_address
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            ZecliError::Network(
+                "Near Intents live inbound quote did not include a depositAddress".into(),
+            )
+        })?;
+
+    let now_ts = Utc::now().timestamp();
+    record_swap_row(
+        conn,
+        SwapRowRecord {
+            deposit_address: &deposit_address,
+            txid: "",
+            provider: provider.provider_name(),
+            direction: SwapDirection::Inbound,
+            swap_type,
+            origin_asset: &origin_label,
+            amount_in_atomic: &quote.amount_in_atomic,
+            amount_in_zatoshis: 0,
+            destination_asset: "zec:ZEC",
+            destination_address: &input.receiving_address,
+            expected_amount_out: &quote.amount_out_atomic,
+            expected_amount_out_zatoshis: Some(expected_out_zat),
+            refund_address: input.refund_address.trim(),
+            deadline_iso: &quote.deadline_iso,
+            status: "PENDING_DEPOSIT",
+            now_ts,
+        },
+    )?;
+
+    let (final_status, dest_tx_hash) = if input.wait {
+        let polled = poll_swap_until_terminal(
+            provider,
+            conn,
+            &deposit_address,
+            None,
+            Duration::from_secs(input.wait_timeout_secs),
+            input.poll_interval,
+        )
+        .await?;
+        if let Some(ref dest_hash) = polled.destination_tx_hash {
+            update_swap_txid(conn, &deposit_address, dest_hash)?;
+        }
+        (polled.status, polled.destination_tx_hash)
+    } else {
+        ("PENDING_DEPOSIT".to_string(), None)
+    };
+
+    Ok(InboundSwapResult {
+        provider: provider.provider_name(),
+        direction: SwapDirection::Inbound,
+        dry_run: false,
+        swap_type,
+        origin_asset: origin_label,
+        destination_asset: "zec:ZEC".into(),
+        deposit_address: Some(deposit_address),
+        receiving_address: input.receiving_address.clone(),
+        refund_address: input.refund_address.trim().to_string(),
+        amount_in_atomic: quote.amount_in_atomic,
+        amount_in_formatted: quote.amount_in_formatted,
+        expected_amount_out_zatoshis: expected_out_zat,
+        expected_amount_out_zec: format_zatoshis(expected_out_zat),
+        deadline_iso: quote.deadline_iso,
+        status: final_status,
+        destination_tx_hash: dest_tx_hash,
+    })
+}
+
 async fn poll_swap_until_terminal(
     provider: &dyn SwapProvider,
     conn: &Connection,
     deposit_address: &str,
-    committed_txid: &str,
+    committed_txid: Option<&str>,
     timeout: Duration,
     interval: Duration,
 ) -> Result<SwapStatusResponse> {
     let deadline = Instant::now() + timeout;
-    let mut last_status = "SUBMITTED".to_string();
+    let mut last_status = if committed_txid.is_some() {
+        "SUBMITTED".to_string()
+    } else {
+        "PENDING_DEPOSIT".to_string()
+    };
+    let tx_ctx = match committed_txid {
+        Some(t) => format!("txid: {t}, "),
+        None => String::new(),
+    };
     loop {
         match provider.get_status(deposit_address).await {
             Ok(st) => {
@@ -375,7 +644,7 @@ async fn poll_swap_until_terminal(
                     "SUCCESS" => return Ok(st),
                     "REFUNDED" | "FAILED" | "EXPIRED" => {
                         return Err(ZecliError::Network(format!(
-                            "Near Intents swap (txid: {committed_txid}, deposit: {deposit_address}) ended in terminal state '{}' (refunded: {:?})",
+                            "Near Intents swap ({tx_ctx}deposit: {deposit_address}) ended in terminal state '{}' (refunded: {:?})",
                             st.status, st.refunded_amount
                         )));
                     }
@@ -383,62 +652,82 @@ async fn poll_swap_until_terminal(
                 }
             }
             Err(_) => {
-                // Retry transient /v0/status network errors until timeout without losing committed txid.
+                // Retry transient /v0/status network errors until timeout without losing committed state.
             }
         }
         if Instant::now() >= deadline {
             return Err(ZecliError::Network(format!(
-                "timed out waiting for Near Intents swap (txid: {committed_txid}, deposit: {deposit_address}, last status: '{last_status}')"
+                "timed out waiting for Near Intents swap ({tx_ctx}deposit: {deposit_address}, last status: '{last_status}')"
             )));
         }
         tokio::time::sleep(interval).await;
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_swap_row(
-    conn: &Connection,
-    deposit_address: &str,
-    txid: &str,
-    provider: &str,
+struct SwapRowRecord<'a> {
+    deposit_address: &'a str,
+    txid: &'a str,
+    provider: &'a str,
+    direction: SwapDirection,
     swap_type: SwapType,
+    origin_asset: &'a str,
+    amount_in_atomic: &'a str,
     amount_in_zatoshis: u64,
-    destination_asset: &str,
-    destination_address: &str,
-    expected_amount_out: &str,
-    refund_address: &str,
-    deadline_iso: &str,
-    status: &str,
+    destination_asset: &'a str,
+    destination_address: &'a str,
+    expected_amount_out: &'a str,
+    expected_amount_out_zatoshis: Option<u64>,
+    refund_address: &'a str,
+    deadline_iso: &'a str,
+    status: &'a str,
     now_ts: i64,
-) -> Result<()> {
-    let swap_type_str = match swap_type {
+}
+
+fn record_swap_row(conn: &Connection, rec: SwapRowRecord<'_>) -> Result<()> {
+    let direction_str = match rec.direction {
+        SwapDirection::Outbound => "outbound",
+        SwapDirection::Inbound => "inbound",
+    };
+    let swap_type_str = match rec.swap_type {
         SwapType::ExactInput => "EXACT_INPUT",
         SwapType::ExactOutput => "EXACT_OUTPUT",
     };
-    let amt_i64 = i64::try_from(amount_in_zatoshis)
+    let amt_i64 = i64::try_from(rec.amount_in_zatoshis)
         .map_err(|_| ZecliError::Storage("swap amount exceeds i64".into()))?;
+    let out_zat_i64 = rec
+        .expected_amount_out_zatoshis
+        .map(|z| {
+            i64::try_from(z)
+                .map_err(|_| ZecliError::Storage("swap output zatoshi amount exceeds i64".into()))
+        })
+        .transpose()?;
     conn.execute(
         r#"
         INSERT OR REPLACE INTO ext_zecli_swaps (
             deposit_address, txid, provider, swap_type, amount_in_zatoshis,
             destination_asset, destination_address, expected_amount_out,
-            refund_address, deadline_iso, status, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            refund_address, deadline_iso, status, created_at, updated_at,
+            direction, origin_asset, amount_in_atomic, expected_amount_out_zatoshis
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
         "#,
         params![
-            deposit_address,
-            txid,
-            provider,
+            rec.deposit_address,
+            rec.txid,
+            rec.provider,
             swap_type_str,
             amt_i64,
-            destination_asset,
-            destination_address,
-            expected_amount_out,
-            refund_address,
-            deadline_iso,
-            status,
-            now_ts,
-            now_ts,
+            rec.destination_asset,
+            rec.destination_address,
+            rec.expected_amount_out,
+            rec.refund_address,
+            rec.deadline_iso,
+            rec.status,
+            rec.now_ts,
+            rec.now_ts,
+            direction_str,
+            rec.origin_asset,
+            rec.amount_in_atomic,
+            out_zat_i64,
         ],
     )
     .map_err(|e| ZecliError::Storage(format!("failed to persist swap record: {e}")))?;
@@ -451,5 +740,14 @@ fn update_swap_status(conn: &Connection, deposit_address: &str, status: &str) ->
         params![status, Utc::now().timestamp(), deposit_address],
     )
     .map_err(|e| ZecliError::Storage(format!("failed to update swap status: {e}")))?;
+    Ok(())
+}
+
+fn update_swap_txid(conn: &Connection, deposit_address: &str, txid: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE ext_zecli_swaps SET txid = ?1, updated_at = ?2 WHERE deposit_address = ?3",
+        params![txid, Utc::now().timestamp(), deposit_address],
+    )
+    .map_err(|e| ZecliError::Storage(format!("failed to update swap txid: {e}")))?;
     Ok(())
 }

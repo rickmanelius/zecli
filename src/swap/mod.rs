@@ -9,6 +9,13 @@ use std::pin::Pin;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SwapDirection {
+    Outbound,
+    Inbound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum SwapType {
     ExactInput,
@@ -40,7 +47,11 @@ pub struct SwapQuoteRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwapQuote {
     pub deposit_address: Option<String>,
-    pub amount_in_zatoshis: u64,
+    pub amount_in_atomic: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount_in_formatted: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount_in_zatoshis: Option<u64>,
     pub amount_out_atomic: String,
     pub amount_out_formatted: Option<String>,
     pub deadline_iso: String,

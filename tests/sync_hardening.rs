@@ -1,13 +1,17 @@
 use std::sync::{Arc, Mutex};
+use tempfile::TempDir;
 use tonic::Status;
 use zcash_client_backend::proto::compact_formats::CompactBlock;
 use zcash_client_backend::proto::service::*;
 use zcash_protocol::consensus::BranchId;
-use zecli::config::WalletNetwork;
+use zecli::config::{AuthMode, GlobalConfig, WalletNetwork, resolve_lwd_endpoints};
 use zecli::error::{ExitCode, Result, ZecliError};
+use zecli::output::{JsonMeta, render_json_success, render_json_success_with_meta};
+use zecli::storage::index::WalletIndex;
 use zecli::sync::enhance::verify_fetched_transaction;
 use zecli::sync::lwd::{
-    BoxFuture, LwdClient, connect_verified_lwd, map_grpc_error, verify_server_info,
+    BoxFuture, LwdClient, connect_verified_lwd, map_grpc_error,
+    select_verified_lwd_from_candidates, verify_server_info,
 };
 use zecli::sync::scanner::{
     compute_bounded_expiry_height, download_blocks_bounded, fetch_subtree_roots_bounded,
@@ -285,4 +289,208 @@ fn fetched_transaction_rejects_corrupted_or_mismatched_bytes() {
     let fake_txid = zcash_protocol::TxId::from_bytes([7u8; 32]);
     let err = verify_fetched_transaction(&fake_txid, b"not-a-valid-tx", BranchId::Nu6).unwrap_err();
     assert_eq!(err.exit_code(), ExitCode::Network);
+}
+
+#[test]
+fn global_and_per_wallet_lwd_fallback_config_precedence_and_validation() {
+    let tmp = TempDir::new().unwrap();
+
+    // Persist ordered global endpoints for mainnet
+    GlobalConfig::with_exclusive_lock(tmp.path(), |cfg| {
+        cfg.set_endpoints(
+            WalletNetwork::Main,
+            &[
+                "https://primary.zec.rocks:443",
+                "https://backup.zec.rocks:443",
+                "https://primary.zec.rocks:443", // duplicate collapsed while preserving order
+            ],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let loaded = GlobalConfig::load(tmp.path()).unwrap();
+    assert_eq!(
+        loaded.endpoints_for(WalletNetwork::Main),
+        vec![
+            "https://primary.zec.rocks/".to_string(),
+            "https://backup.zec.rocks/".to_string(),
+        ]
+    );
+
+    // Reject plaintext http:// on mainnet in GlobalConfig
+    let bad = GlobalConfig::with_exclusive_lock(tmp.path(), |cfg| {
+        cfg.set_endpoints(WalletNetwork::Main, &["http://127.0.0.1:9067"])?;
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(bad.exit_code(), ExitCode::Usage);
+
+    // Per-wallet endpoints override global endpoints; CLI flags override per-wallet endpoints
+    WalletIndex::with_exclusive_lock(tmp.path(), |idx| {
+        idx.register("ops", WalletNetwork::Main, AuthMode::Vault, None)?;
+        idx.set_lwd_endpoints(
+            "ops",
+            vec![
+                "https://wallet-a.example:443".into(),
+                "https://wallet-b.example:443".into(),
+            ],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let idx = WalletIndex::load(tmp.path()).unwrap();
+    let wallet_eps = idx.find("ops").unwrap().configured_lwd_endpoints();
+    let global_eps = loaded.endpoints_for(WalletNetwork::Main);
+
+    // Global wins when wallet and CLI are empty
+    let from_global =
+        resolve_lwd_endpoints(None, &[], &[], &global_eps, WalletNetwork::Main).unwrap();
+    assert_eq!(from_global, global_eps);
+
+    // Wallet wins over global when CLI is empty
+    let from_wallet =
+        resolve_lwd_endpoints(None, &[], &wallet_eps, &global_eps, WalletNetwork::Main).unwrap();
+    assert_eq!(
+        from_wallet,
+        vec![
+            "https://wallet-a.example/".to_string(),
+            "https://wallet-b.example/".to_string(),
+        ]
+    );
+
+    // CLI wins over wallet and global
+    let cli_fb = vec!["https://cli-fb.example:443".to_string()];
+    let from_cli = resolve_lwd_endpoints(
+        Some("https://cli-primary.example:443"),
+        &cli_fb,
+        &wallet_eps,
+        &global_eps,
+        WalletNetwork::Main,
+    )
+    .unwrap();
+    assert_eq!(
+        from_cli,
+        vec![
+            "https://cli-primary.example/".to_string(),
+            "https://cli-fb.example/".to_string(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn fallback_endpoint_selection_enforces_identity_and_monotonic_tip_checks() {
+    let valid_main_info = LightdInfo {
+        chain_name: "main".into(),
+        sapling_activation_height: 419_200,
+        consensus_branch_id: "c8e71055".into(),
+        block_height: 2_800_010,
+        ..Default::default()
+    };
+
+    let candidates = vec![
+        "https://down.example:443".to_string(),
+        "https://wrong-chain.example:443".to_string(),
+        "https://wrong-branch.example:443".to_string(),
+        "https://wrong-sapling.example:443".to_string(),
+        "https://regressed-tip.example:443".to_string(),
+        "https://healthy-fallback.example:443".to_string(),
+    ];
+
+    let (_, _info, meta) = select_verified_lwd_from_candidates(
+        &candidates,
+        WalletNetwork::Main,
+        2_800_000, // local monotonic tip floor
+        "direct",
+        |url| {
+            let valid = valid_main_info.clone();
+            async move {
+                match url.host_str().unwrap_or("") {
+                    "down.example" => Err(ZecliError::Network("connection refused".into())),
+                    "wrong-chain.example" => Ok(MockLwdClient {
+                        info: LightdInfo {
+                            chain_name: "test".into(),
+                            ..valid
+                        },
+                        tip_height: 2_800_010,
+                        ..Default::default()
+                    }),
+                    "wrong-branch.example" => Ok(MockLwdClient {
+                        info: LightdInfo {
+                            consensus_branch_id: "76b809bb".into(), // Sapling branch on NU6 height
+                            ..valid
+                        },
+                        tip_height: 2_800_010,
+                        ..Default::default()
+                    }),
+                    "wrong-sapling.example" => Ok(MockLwdClient {
+                        info: LightdInfo {
+                            sapling_activation_height: 999,
+                            ..valid
+                        },
+                        tip_height: 2_800_010,
+                        ..Default::default()
+                    }),
+                    "regressed-tip.example" => Ok(MockLwdClient {
+                        info: LightdInfo {
+                            block_height: 2_799_999,
+                            ..valid
+                        },
+                        tip_height: 2_799_999,
+                        ..Default::default()
+                    }),
+                    "healthy-fallback.example" => Ok(MockLwdClient {
+                        info: valid,
+                        tip_height: 2_800_010,
+                        ..Default::default()
+                    }),
+                    other => panic!("unexpected host {other}"),
+                }
+            }
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(meta.endpoint, "https://healthy-fallback.example/");
+    assert!(meta.fallback_used);
+    assert_eq!(meta.attempted_endpoints.len(), 6);
+    assert_eq!(meta.transport, "direct");
+
+    // Verify JSON metadata reports the handling server and omits meta when unused
+    let with_meta: serde_json::Value = serde_json::from_str(&render_json_success_with_meta(
+        serde_json::json!({"synced": true}),
+        Some(JsonMeta {
+            lwd_endpoint: Some(meta.endpoint.clone()),
+            lwd_fallback_used: Some(meta.fallback_used),
+            transport: Some(meta.transport.to_string()),
+        }),
+    ))
+    .unwrap();
+    assert_eq!(
+        with_meta["meta"]["lwd_endpoint"],
+        "https://healthy-fallback.example/"
+    );
+    assert_eq!(with_meta["meta"]["lwd_fallback_used"], true);
+    assert_eq!(with_meta["meta"]["transport"], "direct");
+
+    let without_meta: serde_json::Value =
+        serde_json::from_str(&render_json_success(serde_json::json!({"ok": 1}))).unwrap();
+    assert!(without_meta.get("meta").is_none());
+
+    // When all candidates fail, return deterministic ExitCode::Network
+    let all_fail = select_verified_lwd_from_candidates(
+        &[
+            "https://down-a.example:443".into(),
+            "https://down-b.example:443".into(),
+        ],
+        WalletNetwork::Main,
+        2_800_000,
+        "direct",
+        |_| async { Err::<MockLwdClient, _>(ZecliError::Network("timeout".into())) },
+    )
+    .await
+    .err()
+    .expect("expected failure when all endpoints fail");
+    assert_eq!(all_fail.exit_code(), ExitCode::Network);
 }

@@ -43,9 +43,63 @@ pub fn init_extension_tables(conn: &Connection) -> Result<()> {
             deadline_iso TEXT NOT NULL,
             status TEXT NOT NULL,
             created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
+            updated_at INTEGER NOT NULL,
+            direction TEXT NOT NULL DEFAULT 'outbound',
+            origin_asset TEXT NOT NULL DEFAULT 'zec:ZEC',
+            amount_in_atomic TEXT NOT NULL DEFAULT '',
+            expected_amount_out_zatoshis INTEGER
         );
         "#,
     )
-    .map_err(|e| ZecliError::Storage(format!("failed to initialize ext_zecli_* tables: {e}")))
+    .map_err(|e| ZecliError::Storage(format!("failed to initialize ext_zecli_* tables: {e}")))?;
+
+    // Idempotent column migrations for v0.1 wallet databases upgrading to bidirectional swaps.
+    let mut existing_cols = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(ext_zecli_swaps)")
+            .map_err(|e| {
+                ZecliError::Storage(format!("failed to inspect ext_zecli_swaps schema: {e}"))
+            })?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| {
+                ZecliError::Storage(format!("failed to read ext_zecli_swaps columns: {e}"))
+            })?;
+        for col in rows {
+            existing_cols.push(col.map_err(|e| {
+                ZecliError::Storage(format!("failed to decode ext_zecli_swaps column: {e}"))
+            })?);
+        }
+    }
+
+    let migrations: &[(&str, &str)] = &[
+        (
+            "direction",
+            "ALTER TABLE ext_zecli_swaps ADD COLUMN direction TEXT NOT NULL DEFAULT 'outbound'",
+        ),
+        (
+            "origin_asset",
+            "ALTER TABLE ext_zecli_swaps ADD COLUMN origin_asset TEXT NOT NULL DEFAULT 'zec:ZEC'",
+        ),
+        (
+            "amount_in_atomic",
+            "ALTER TABLE ext_zecli_swaps ADD COLUMN amount_in_atomic TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "expected_amount_out_zatoshis",
+            "ALTER TABLE ext_zecli_swaps ADD COLUMN expected_amount_out_zatoshis INTEGER",
+        ),
+    ];
+    for (col_name, ddl) in migrations {
+        if !existing_cols.iter().any(|c| c == col_name) {
+            conn.execute(ddl, []).map_err(|e| {
+                ZecliError::Storage(format!(
+                    "failed to migrate ext_zecli_swaps column '{col_name}': {e}"
+                ))
+            })?;
+        }
+    }
+
+    Ok(())
 }

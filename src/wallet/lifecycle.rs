@@ -1,4 +1,6 @@
-use crate::config::{AuthMode, WalletNetwork, validate_lwd_url, validate_wallet_name};
+use crate::config::{
+    AuthMode, WalletNetwork, validate_lwd_endpoint_list, validate_lwd_url, validate_wallet_name,
+};
 use crate::error::{Result, ZecliError};
 use crate::fs_security::{
     create_private_dir_exclusive, ensure_private_dir, reject_if_symlink,
@@ -9,10 +11,10 @@ use crate::secret::keychain::{CredentialStore, KEYCHAIN_SERVICE};
 use crate::secret::vault::{WalletSecrets, generate_random_key};
 use crate::secret::{load_wallet_vault, store_wallet_vault};
 use crate::storage::WalletPaths;
-use crate::storage::db::{ZecliWalletDb, open_wallet_db};
+use crate::storage::db::{NetworkParams, ZecliWalletDb, open_wallet_db};
 use crate::storage::index::{WalletIndex, WalletIndexEntry};
 use crate::storage::lock::{LockKind, WalletLock};
-use crate::wallet::address::get_default_shielded_address;
+use crate::wallet::address::{get_default_shielded_address, shielded_ua_request_for_ufvk};
 use crate::wallet::recovery::RecoveryDetails;
 use bip0039::{English, Mnemonic};
 use rand::TryRng;
@@ -21,7 +23,10 @@ use secrecy::SecretVec;
 use serde::Serialize;
 use std::path::Path;
 use std::time::Duration;
-use zcash_client_backend::data_api::{AccountBirthday, WalletWrite, chain::ChainState};
+use zcash_client_backend::data_api::{
+    AccountBirthday, AccountPurpose, WalletWrite, chain::ChainState,
+};
+use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::block::BlockHash;
 use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade, Parameters};
 use zeroize::Zeroizing;
@@ -31,6 +36,7 @@ pub struct CreatedWalletSummary {
     pub name: String,
     pub network: WalletNetwork,
     pub auth_mode: AuthMode,
+    pub watch_only: bool,
     pub birthday_height: u32,
     pub default_address: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,6 +49,7 @@ impl std::fmt::Debug for CreatedWalletSummary {
             .field("name", &self.name)
             .field("network", &self.network)
             .field("auth_mode", &self.auth_mode)
+            .field("watch_only", &self.watch_only)
             .field("birthday_height", &self.birthday_height)
             .field("default_address", &self.default_address)
             .field(
@@ -120,6 +127,33 @@ pub fn create_wallet_with_treestate(
     cred_store: &dyn CredentialStore,
     cred_inputs: &CredentialInputs,
 ) -> Result<CreatedWalletSummary> {
+    create_wallet_with_options(
+        data_dir,
+        name,
+        network,
+        auth_mode,
+        birthday,
+        treestate,
+        lwd_url,
+        Vec::new(),
+        cred_store,
+        cred_inputs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_wallet_with_options(
+    data_dir: &Path,
+    name: &str,
+    network: WalletNetwork,
+    auth_mode: AuthMode,
+    birthday: Option<u32>,
+    treestate: Option<zcash_client_backend::proto::service::TreeState>,
+    lwd_url: Option<String>,
+    lwd_fallbacks: Vec<String>,
+    cred_store: &dyn CredentialStore,
+    cred_inputs: &CredentialInputs,
+) -> Result<CreatedWalletSummary> {
     let phrase = generate_fresh_mnemonic()?;
     let mut summary = create_or_import_wallet(
         data_dir,
@@ -130,6 +164,7 @@ pub fn create_wallet_with_treestate(
         birthday,
         treestate,
         lwd_url,
+        lwd_fallbacks,
         cred_store,
         cred_inputs,
     )?;
@@ -185,9 +220,223 @@ pub fn import_wallet_with_treestate(
         birthday,
         treestate,
         lwd_url,
+        Vec::new(),
         cred_store,
         cred_inputs,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn import_wallet_with_options(
+    data_dir: &Path,
+    name: &str,
+    phrase: &str,
+    network: WalletNetwork,
+    auth_mode: AuthMode,
+    birthday: Option<u32>,
+    treestate: Option<zcash_client_backend::proto::service::TreeState>,
+    lwd_url: Option<String>,
+    lwd_fallbacks: Vec<String>,
+    cred_store: &dyn CredentialStore,
+    cred_inputs: &CredentialInputs,
+) -> Result<CreatedWalletSummary> {
+    create_or_import_wallet(
+        data_dir,
+        name,
+        phrase,
+        network,
+        auth_mode,
+        birthday,
+        treestate,
+        lwd_url,
+        lwd_fallbacks,
+        cred_store,
+        cred_inputs,
+    )
+}
+
+/// Validate a Unified Full Viewing Key string against `network` and confirm it holds a shielded receiver.
+pub fn validate_ufvk(ufvk_str: &str, network: WalletNetwork) -> Result<UnifiedFullViewingKey> {
+    let trimmed = ufvk_str.trim();
+    if trimmed.is_empty() {
+        return Err(ZecliError::Usage("UFVK cannot be empty".into()));
+    }
+    let params = NetworkParams::from(network);
+    let ufvk = UnifiedFullViewingKey::decode(&params, trimmed).map_err(|e| {
+        ZecliError::Usage(format!(
+            "invalid Unified Full Viewing Key for network '{}': {e}",
+            network.as_str()
+        ))
+    })?;
+    shielded_ua_request_for_ufvk(&ufvk)?;
+    Ok(ufvk)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn import_ufvk_wallet(
+    data_dir: &Path,
+    name: &str,
+    ufvk_str: &str,
+    network: WalletNetwork,
+    auth_mode: AuthMode,
+    birthday: Option<u32>,
+    lwd_url: Option<String>,
+    cred_store: &dyn CredentialStore,
+    cred_inputs: &CredentialInputs,
+) -> Result<CreatedWalletSummary> {
+    import_ufvk_wallet_with_options(
+        data_dir,
+        name,
+        ufvk_str,
+        network,
+        auth_mode,
+        birthday,
+        None,
+        lwd_url,
+        Vec::new(),
+        cred_store,
+        cred_inputs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn import_ufvk_wallet_with_options(
+    data_dir: &Path,
+    name: &str,
+    ufvk_str: &str,
+    network: WalletNetwork,
+    auth_mode: AuthMode,
+    birthday: Option<u32>,
+    treestate: Option<zcash_client_backend::proto::service::TreeState>,
+    lwd_url: Option<String>,
+    lwd_fallbacks: Vec<String>,
+    cred_store: &dyn CredentialStore,
+    cred_inputs: &CredentialInputs,
+) -> Result<CreatedWalletSummary> {
+    validate_wallet_name(name)?;
+    if let Some(ref url) = lwd_url {
+        validate_lwd_url(url, network)?;
+    }
+    let validated_fallbacks = validate_lwd_endpoint_list(&lwd_fallbacks, network)?;
+    let ufvk = validate_ufvk(ufvk_str, network)?;
+    let birthday_height = birthday.unwrap_or_else(|| default_birthday_for_network(network));
+
+    ensure_private_dir(data_dir)?;
+    let wallets_root = data_dir.join("wallets");
+    ensure_private_dir(&wallets_root)?;
+
+    WalletIndex::with_exclusive_lock(data_dir, |idx| {
+        if idx.find(name).is_some() {
+            return Err(ZecliError::Usage(format!("wallet '{name}' already exists")));
+        }
+
+        let paths = WalletPaths::for_wallet(data_dir, name);
+        reject_intermediate_symlinks(data_dir, &paths.dir)?;
+        if paths.dir.exists() {
+            return Err(ZecliError::Usage(format!(
+                "wallet directory '{}' already exists on disk",
+                paths.dir.display()
+            )));
+        }
+
+        create_private_dir_exclusive(&paths.dir)?;
+        let lock = WalletLock::acquire(
+            &paths.lock_path,
+            LockKind::Exclusive,
+            Duration::from_secs(5),
+        )?;
+
+        let db_key = generate_random_key();
+        let secrets = WalletSecrets::new_watch_only(db_key, birthday_height);
+
+        let setup_res = (|| -> Result<String> {
+            store_wallet_vault(
+                &paths.vault_path,
+                name,
+                auth_mode,
+                &secrets,
+                cred_store,
+                cred_inputs,
+            )?;
+
+            let mut wdb = open_wallet_db(&paths, network, secrets.db_key())?;
+            let acct_birthday = match treestate {
+                Some(ts) => AccountBirthday::from_treestate(ts, None).map_err(|e| {
+                    ZecliError::Network(format!(
+                        "invalid birthday TreeState from lightwalletd: {e:?}"
+                    ))
+                })?,
+                None => {
+                    let chain_state = ChainState::empty(
+                        BlockHeight::from_u32(birthday_height.saturating_sub(1)),
+                        BlockHash([0u8; 32]),
+                    );
+                    AccountBirthday::from_parts(chain_state, None)
+                }
+            };
+
+            wdb.import_account_ufvk(
+                name,
+                &ufvk,
+                &acct_birthday,
+                AccountPurpose::ViewOnly,
+                Some("zecli-ufvk-import"),
+            )
+            .map_err(|e| {
+                ZecliError::Storage(format!("failed to import watch-only UFVK account: {e}"))
+            })?;
+
+            wdb.transactionally_with_extension(|_wdb, ext| {
+                ext.execute(
+                    "INSERT OR REPLACE INTO ext_zecli_meta (key, value) VALUES ('network', ?1)",
+                    [network.as_str()],
+                )?;
+                ext.execute(
+                    "INSERT OR REPLACE INTO ext_zecli_meta (key, value) VALUES ('birthday_height', ?1)",
+                    [birthday_height.to_string()],
+                )?;
+                ext.execute(
+                    "INSERT OR REPLACE INTO ext_zecli_meta (key, value) VALUES ('watch_only', 'true')",
+                    [],
+                )?;
+                Ok::<_, rusqlite::Error>(())
+            })
+            .map_err(|e| ZecliError::Storage(format!("failed to store wallet metadata: {e}")))?;
+
+            get_default_shielded_address(&wdb)
+        })();
+
+        match setup_res {
+            Ok(default_address) => {
+                idx.register_with_options(
+                    name,
+                    network,
+                    auth_mode,
+                    lwd_url,
+                    validated_fallbacks,
+                    true,
+                )?;
+                drop(lock);
+                Ok(CreatedWalletSummary {
+                    name: name.to_string(),
+                    network,
+                    auth_mode,
+                    watch_only: true,
+                    birthday_height,
+                    default_address,
+                    recovery_phrase: None,
+                })
+            }
+            Err(e) => {
+                drop(lock);
+                let _ = std::fs::remove_dir_all(&paths.dir);
+                if auth_mode == AuthMode::Keychain {
+                    let _ = cred_store.delete(KEYCHAIN_SERVICE, name);
+                }
+                Err(e)
+            }
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -200,6 +449,7 @@ fn create_or_import_wallet(
     birthday: Option<u32>,
     treestate: Option<zcash_client_backend::proto::service::TreeState>,
     lwd_url: Option<String>,
+    lwd_fallbacks: Vec<String>,
     cred_store: &dyn CredentialStore,
     cred_inputs: &CredentialInputs,
 ) -> Result<CreatedWalletSummary> {
@@ -207,6 +457,7 @@ fn create_or_import_wallet(
     if let Some(ref url) = lwd_url {
         validate_lwd_url(url, network)?;
     }
+    let validated_fallbacks = validate_lwd_endpoint_list(&lwd_fallbacks, network)?;
 
     let mnemonic = validate_mnemonic(phrase)?;
     let seed_bytes = Zeroizing::new(mnemonic.to_seed("").to_vec());
@@ -281,6 +532,10 @@ fn create_or_import_wallet(
                     "INSERT OR REPLACE INTO ext_zecli_meta (key, value) VALUES ('birthday_height', ?1)",
                     [birthday_height.to_string()],
                 )?;
+                ext.execute(
+                    "INSERT OR REPLACE INTO ext_zecli_meta (key, value) VALUES ('watch_only', 'false')",
+                    [],
+                )?;
                 Ok::<_, rusqlite::Error>(())
             })
             .map_err(|e| ZecliError::Storage(format!("failed to store wallet metadata: {e}")))?;
@@ -290,12 +545,20 @@ fn create_or_import_wallet(
 
         match setup_res {
             Ok(default_address) => {
-                idx.register(name, network, auth_mode, lwd_url)?;
+                idx.register_with_options(
+                    name,
+                    network,
+                    auth_mode,
+                    lwd_url,
+                    validated_fallbacks,
+                    false,
+                )?;
                 drop(lock);
                 Ok(CreatedWalletSummary {
                     name: name.to_string(),
                     network,
                     auth_mode,
+                    watch_only: false,
                     birthday_height,
                     default_address,
                     recovery_phrase: None,
@@ -320,6 +583,24 @@ pub struct OpenedWallet {
     pub secrets: WalletSecrets,
     pub db: ZecliWalletDb,
     pub _lock: WalletLock,
+}
+
+impl OpenedWallet {
+    /// Returns true if this wallet is watch-only (UFVK-only, zero spending authority).
+    pub fn is_watch_only(&self) -> bool {
+        self.entry.watch_only || self.secrets.is_watch_only()
+    }
+
+    /// Reject value-moving or seed-requiring operations on watch-only wallets with ExitCode::Usage.
+    pub fn ensure_spending_capable(&self, action: &str) -> Result<()> {
+        if self.is_watch_only() {
+            return Err(ZecliError::Usage(format!(
+                "wallet '{}' is watch-only (UFVK-only) and cannot {action}",
+                self.entry.name
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Open an existing wallet under an advisory lock, rejecting intermediate symlinks, decrypting its vault,
@@ -526,6 +807,7 @@ pub fn read_recovery_details(
         cred_store,
         cred_inputs,
     )?;
+    opened.ensure_spending_capable("display a recovery phrase")?;
     Ok(RecoveryDetails {
         wallet: opened.entry.name,
         birthday_height: opened.secrets.birthday_height(),

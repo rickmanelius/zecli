@@ -5,7 +5,7 @@ use serde::Serialize;
 use zcash_address::unified::{self, Container};
 use zcash_address::{ConversionError, ToAddress, TryFromAddress, ZcashAddress};
 use zcash_client_backend::data_api::{Account, WalletRead, WalletWrite};
-use zcash_keys::keys::{ReceiverRequirement, UnifiedAddressRequest};
+use zcash_keys::keys::{ReceiverRequirement, UnifiedAddressRequest, UnifiedFullViewingKey};
 use zcash_protocol::consensus::NetworkType;
 
 #[derive(Debug, Clone, Serialize)]
@@ -167,6 +167,38 @@ pub fn shielded_only_ua_request() -> UnifiedAddressRequest {
     )
 }
 
+/// Build a shielded-only Unified Address request matching the receivers available in `ufvk`
+/// (prefers Orchard/Ironwood; falls back to Sapling-only for Sapling-only watch-only UFVKs).
+pub fn shielded_ua_request_for_ufvk(ufvk: &UnifiedFullViewingKey) -> Result<UnifiedAddressRequest> {
+    if ufvk.orchard().is_some() {
+        Ok(shielded_only_ua_request())
+    } else if ufvk.sapling().is_some() {
+        Ok(UnifiedAddressRequest::unsafe_custom(
+            ReceiverRequirement::Omit,
+            ReceiverRequirement::Require,
+            ReceiverRequirement::Omit,
+        ))
+    } else {
+        Err(ZecliError::Usage(
+            "UFVK contains no shielded receiver (Orchard or Sapling required)".into(),
+        ))
+    }
+}
+
+/// Return the encoded Unified Full Viewing Key (UFVK) for the wallet's primary account.
+pub fn get_account_ufvk(wdb: &ZecliWalletDb) -> Result<String> {
+    let acct_id = primary_account_id(wdb)?;
+    let acct = wdb
+        .get_account(acct_id)
+        .map_err(|e| ZecliError::Storage(format!("failed to load account: {e}")))?
+        .ok_or_else(|| ZecliError::Storage("account not found".into()))?;
+    let ufvk = acct
+        .ufvk()
+        .ok_or_else(|| ZecliError::Storage("account is missing UFVK".into()))?;
+    ufvk.encode(wdb.params())
+        .map_err(|e| ZecliError::Storage(format!("failed to encode UFVK: {e}")))
+}
+
 /// Return the wallet's default shielded-only unified receiving address (Ironwood/Orchard receiver only, zero transparent receiver).
 pub fn get_default_shielded_address(wdb: &ZecliWalletDb) -> Result<String> {
     let acct_id = primary_account_id(wdb)?;
@@ -177,21 +209,30 @@ pub fn get_default_shielded_address(wdb: &ZecliWalletDb) -> Result<String> {
     let ufvk = acct
         .ufvk()
         .ok_or_else(|| ZecliError::Storage("account is missing UFVK".into()))?;
-    let (ua, _) = ufvk
-        .default_address(shielded_only_ua_request())
-        .map_err(|e| {
-            ZecliError::Storage(format!(
-                "failed to derive shielded-only default address: {e}"
-            ))
-        })?;
+    let req = shielded_ua_request_for_ufvk(ufvk)?;
+    let (ua, _) = ufvk.default_address(req).map_err(|e| {
+        ZecliError::Storage(format!(
+            "failed to derive shielded-only default address: {e}"
+        ))
+    })?;
     Ok(ua.encode(wdb.params()))
 }
 
 /// Derive a fresh diversified shielded-only unified address (Ironwood/Orchard receiver only).
 pub fn derive_new_shielded_address(wdb: &mut ZecliWalletDb) -> Result<String> {
     let acct_id = primary_account_id(wdb)?;
+    let req = {
+        let acct = wdb
+            .get_account(acct_id)
+            .map_err(|e| ZecliError::Storage(format!("failed to load account: {e}")))?
+            .ok_or_else(|| ZecliError::Storage("account not found".into()))?;
+        let ufvk = acct
+            .ufvk()
+            .ok_or_else(|| ZecliError::Storage("account is missing UFVK".into()))?;
+        shielded_ua_request_for_ufvk(ufvk)?
+    };
     let (addr, _idx) = wdb
-        .get_next_available_address(acct_id, shielded_only_ua_request())
+        .get_next_available_address(acct_id, req)
         .map_err(|e| ZecliError::Storage(format!("failed to derive shielded address: {e}")))?
         .ok_or_else(|| ZecliError::Storage("account not found when deriving address".into()))?;
     Ok(addr.encode(wdb.params()))
