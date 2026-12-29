@@ -23,6 +23,10 @@ pub struct WalletIndexEntry {
     pub lwd_fallbacks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<BackendMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_wallet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope_label: Option<String>,
     pub created_at: i64,
 }
 
@@ -155,6 +159,8 @@ impl WalletIndex {
             lwd_url,
             lwd_fallbacks,
             backend: None,
+            parent_wallet: None,
+            envelope_label: None,
             created_at: Utc::now().timestamp(),
         };
         self.wallets.push(entry.clone());
@@ -183,6 +189,69 @@ impl WalletIndex {
         Ok(())
     }
 
+    /// Link a child petty-cash envelope wallet to its parent wallet (validating same network,
+    /// spending-capable parent, and acyclic lineage).
+    pub fn set_parent_envelope(
+        &mut self,
+        child_name: &str,
+        parent_name: &str,
+        label: Option<String>,
+    ) -> Result<()> {
+        if child_name == parent_name {
+            return Err(ZecliError::Usage(
+                "a wallet cannot be its own parent envelope".into(),
+            ));
+        }
+        let parent = self
+            .find(parent_name)
+            .ok_or_else(|| {
+                ZecliError::NotFound(format!("parent wallet '{parent_name}' does not exist"))
+            })?
+            .clone();
+        if parent.watch_only {
+            return Err(ZecliError::Usage(format!(
+                "parent wallet '{parent_name}' is watch-only and cannot sponsor petty-cash envelopes"
+            )));
+        }
+        let child_net = self
+            .find(child_name)
+            .ok_or_else(|| ZecliError::NotFound(format!("wallet '{child_name}' does not exist")))?
+            .network;
+        if child_net != parent.network {
+            return Err(ZecliError::Usage(format!(
+                "child wallet '{child_name}' ({}) must match parent wallet '{parent_name}' ({})",
+                child_net.as_str(),
+                parent.network.as_str()
+            )));
+        }
+        // Prevent parent/child cycles by walking ancestors of `parent_name`.
+        let mut cursor = parent.parent_wallet.as_deref();
+        while let Some(anc) = cursor {
+            if anc == child_name {
+                return Err(ZecliError::Usage(format!(
+                    "parent/child cycle detected linking '{child_name}' under '{parent_name}'"
+                )));
+            }
+            cursor = self.find(anc).and_then(|w| w.parent_wallet.as_deref());
+        }
+
+        let entry = self
+            .wallets
+            .iter_mut()
+            .find(|w| w.name == child_name)
+            .ok_or_else(|| ZecliError::NotFound(format!("wallet '{child_name}' does not exist")))?;
+        entry.parent_wallet = Some(parent_name.to_string());
+        entry.envelope_label = label;
+        Ok(())
+    }
+
+    pub fn children_of(&self, parent_name: &str) -> Vec<&WalletIndexEntry> {
+        self.wallets
+            .iter()
+            .filter(|w| w.parent_wallet.as_deref() == Some(parent_name))
+            .collect()
+    }
+
     pub fn set_default(&mut self, name: &str) -> Result<()> {
         if self.find(name).is_none() {
             return Err(ZecliError::NotFound(format!(
@@ -206,10 +275,27 @@ impl WalletIndex {
             .find(|w| w.name == from)
             .ok_or_else(|| ZecliError::NotFound(format!("wallet '{from}' does not exist")))?;
         entry.name = to.to_string();
+        for w in &mut self.wallets {
+            if w.parent_wallet.as_deref() == Some(from) {
+                w.parent_wallet = Some(to.to_string());
+            }
+        }
         Ok(())
     }
 
     pub fn remove(&mut self, name: &str) -> Result<WalletIndexEntry> {
+        let active_children: Vec<String> = self
+            .children_of(name)
+            .into_iter()
+            .map(|c| c.name.clone())
+            .collect();
+        if !active_children.is_empty() {
+            return Err(ZecliError::Usage(format!(
+                "wallet '{name}' still has {} active child envelope(s) ({}); retire them first with `zecli envelope retire`",
+                active_children.len(),
+                active_children.join(", ")
+            )));
+        }
         let pos = self
             .wallets
             .iter()

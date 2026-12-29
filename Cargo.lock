@@ -3738,6 +3738,7 @@ dependencies = [
  "blake2b_simd",
  "bls12_381",
  "corez",
+ "document-features",
  "ff 0.14.0",
  "getset",
  "jubjub",
@@ -7868,13 +7869,16 @@ dependencies = [
  "nonempty",
  "orchard",
  "pasta_curves",
+ "pczt",
  "percent-encoding",
+ "postcard",
  "prost",
  "rand_core 0.10.1",
  "rayon",
  "sapling-crypto",
  "secp256k1",
  "secrecy",
+ "serde",
  "shardtree",
  "subtle",
  "time",
@@ -7925,6 +7929,7 @@ dependencies = [
  "schemerz-rusqlite",
  "secp256k1",
  "secrecy",
+ "serde",
  "shardtree",
  "static_assertions",
  "subtle",
@@ -8110,7 +8115,7 @@ dependencies = [
 
 [[package]]
 name = "zecli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "argon2",
  "arti-client",
@@ -8131,6 +8136,7 @@ dependencies = [
  "keyring",
  "nonempty",
  "orchard",
+ "pczt",
  "predicates",
  "prost",
  "rand 0.10.5",

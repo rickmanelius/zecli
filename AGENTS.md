@@ -41,20 +41,20 @@ cargo test --features embedded-tor --test tor_transport
 
 - `src/main.rs`: Minimal async binary entrypoint delegating to `zecli::run_from_args`.
 - `src/lib.rs`: Top-level CLI dispatch, JSON envelope rendering, and exit-code mapping (`#![forbid(unsafe_code)]`).
-- `src/cli.rs`: `clap` argument structs and subcommands (`wallet`, `sync`, `status`, `balance`, `address`, `send`, `shield`, `history`, `tx`, `policy`, `config`, `backend`, `swap`).
+- `src/cli.rs`: `clap` argument structs and subcommands (`wallet`, `sync`, `status`, `balance`, `address`, `send`, `shield`, `history`, `tx`, `policy`, `config`, `backend`, `envelope`, `pczt`, `swap`).
 - `src/config.rs`: Network parameters, URL validation, global `config.json`, endpoint precedence, and backend mode resolution.
 - `src/output.rs`: Deterministic `schema_version: "1"` JSON envelopes (`JsonMeta`) and exact integer zatoshi formatting/parsing.
 - `src/sanitize.rs`: ANSI/OSC/control-character sanitization for all untrusted server errors and memos.
 - `src/fs_security.rs`: Symlink rejection, `0700`/`0600` POSIX permissions, macOS Time Machine xattr exclusion, and Windows protected owner-only NTFS DACLs.
 - `src/secret/`: `XChaCha20-Poly1305` AEAD vault (`vault.rs`), OS keychain adapter (`keychain.rs`), and headless password-file/stdin/env credential resolution (`headless.rs`).
 - `src/storage/`: SQLCipher-encrypted `WalletDb` setup (`db.rs`), `ext_zecli_*` migrations (`migrations.rs`), `wallets.json` discovery index (`index.rs`), and advisory file locks (`lock.rs`).
-- `src/wallet/`: Wallet creation/import/import-ufvk/delete (`lifecycle.rs`), shielded/transparent address derivation (`address.rs`), transaction history (`history.rs`), and recovery display (`recovery.rs`).
+- `src/wallet/`: Wallet creation/import/import-ufvk/delete (`lifecycle.rs`), parent/child petty-cash envelope orchestration (`envelope.rs`), shielded/transparent address derivation (`address.rs`), transaction history (`history.rs`), and recovery display (`recovery.rs`).
 - `src/sync/`: Compact-block gRPC sync (`mod.rs`, `lwd.rs`, `scanner.rs`, `transparent.rs`, `enhance.rs`), Zebra/Zaino backend classification and `librustzcash` upgrade tracking (`backend.rs`), direct Zebra JSON-RPC adapter (`zebra.rs`), SOCKS5h proxy (`proxy.rs`), and optional embedded Arti Tor (`tor.rs`).
-- `src/send/`: Dry-run transfer planning and fee verification (`builder.rs`), Orchard proving/signing and broadcast (`broadcast.rs`).
+- `src/send/`: Dry-run transfer planning and fee verification (`builder.rs`), Orchard proving/signing and broadcast (`broadcast.rs`), and two-phase ZIP-374 PCZT plan-and-sign workflow + `PcztSigner` boundary (`pczt.rs`).
 - `src/policy/`: Optional per-wallet soft spending limits (`rules.rs`) and rolling 24h spend ledger (`ledger.rs`).
 - `src/swap/`: Decoupled `SwapProvider` trait (`mod.rs`), Near Intents 1Click client (`near_intents.rs`), and outbound/inbound swap execution (`executor.rs`).
 - `packaging/` and `.github/workflows/release.yml`: 5-target release workflow, SHA-256 checksums, SLSA attestations, crates.io publishing, and Homebrew/Scoop/Winget manifest templates (`packaging/update-manifests.sh`).
-- `tests/`: Integration and contract suites (`cli_contract.rs`, `backend_adapters.rs`, `sync_hardening.rs`, `wallet_lifecycle.rs`, `send_flows.rs`, `policy_guardrails.rs`, `secret_vault.rs`, `storage_security.rs`, `near_intents_swap.rs`, `tor_transport.rs`, `packaging_contract.rs`).
+- `tests/`: Integration and contract suites (`cli_contract.rs`, `backend_adapters.rs`, `envelope_orchestration.rs`, `pczt_workflow.rs`, `sync_hardening.rs`, `wallet_lifecycle.rs`, `send_flows.rs`, `policy_guardrails.rs`, `secret_vault.rs`, `storage_security.rs`, `near_intents_swap.rs`, `tor_transport.rs`, `packaging_contract.rs`).
 
 ## Release and Packaging Checklist
 
