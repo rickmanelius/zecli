@@ -464,6 +464,8 @@ async fn fallback_endpoint_selection_enforces_identity_and_monotonic_tip_checks(
             lwd_endpoint: Some(meta.endpoint.clone()),
             lwd_fallback_used: Some(meta.fallback_used),
             transport: Some(meta.transport.to_string()),
+            backend_indexer: Some(meta.descriptor.indexer.as_str().to_string()),
+            backend_node: Some(meta.descriptor.full_node.as_str().to_string()),
         }),
     ))
     .unwrap();

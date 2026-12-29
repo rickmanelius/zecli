@@ -1,4 +1,5 @@
 use crate::config::{AuthMode, WalletNetwork};
+use crate::sync::backend::BackendMode;
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -17,11 +18,11 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
-    /// Override lightwalletd server URL (https:// required on mainnet/testnet).
+    /// Override lightwalletd/Zaino server URL (https:// required on mainnet/testnet).
     #[arg(long, global = true, env = "ZECLI_LWD")]
     pub lwd: Option<String>,
 
-    /// Additional ordered fallback lightwalletd server URLs (repeatable or comma-separated).
+    /// Additional ordered fallback lightwalletd/Zaino server URLs (repeatable or comma-separated).
     #[arg(
         long = "lwd-fallback",
         global = true,
@@ -29,6 +30,10 @@ pub struct Cli {
         value_delimiter = ','
     )]
     pub lwd_fallbacks: Vec<String>,
+
+    /// Preferred Zcash backend adapter (auto, zaino, lightwalletd, or zebra JSON-RPC for probing).
+    #[arg(long, global = true, value_enum, env = "ZECLI_BACKEND")]
+    pub backend: Option<BackendMode>,
 
     /// Route lightwalletd and Near Intents traffic through a SOCKS5h/Tor proxy (e.g. socks5h://127.0.0.1:9050).
     #[arg(long, global = true, env = "ZECLI_PROXY")]
@@ -122,10 +127,15 @@ pub enum Command {
         #[command(subcommand)]
         command: PolicyCommand,
     },
-    /// Configure global or per-wallet settings such as ordered lightwalletd fallback endpoints.
+    /// Configure global or per-wallet settings such as ordered lightwalletd/Zaino endpoints and backend mode.
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
+    },
+    /// Probe Zcash backends (Zaino, Zebra JSON-RPC, lightwalletd) and inspect consensus network upgrades.
+    Backend {
+        #[command(subcommand)]
+        command: BackendCommand,
     },
     /// Bidirectional cross-chain swaps via Near Intents 1Click (decoupled from core Zcash commands).
     Swap {
@@ -239,10 +249,54 @@ pub enum PolicyCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum ConfigCommand {
-    /// Manage ordered lightwalletd primary and fallback endpoints (global or per-wallet via --wallet).
+    /// Manage ordered lightwalletd/Zaino primary and fallback endpoints (global or per-wallet via --wallet).
     Lwd {
         #[command(subcommand)]
         command: LwdConfigCommand,
+    },
+    /// Manage preferred Zcash backend adapter mode (global or per-wallet via --wallet).
+    Backend {
+        #[command(subcommand)]
+        command: BackendConfigCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BackendConfigCommand {
+    /// Show configured backend mode globally and for any targeted wallet.
+    Show,
+    /// Set preferred backend mode (pass --wallet <name> for per-wallet scope, or omit for global scope).
+    Set {
+        /// Backend adapter mode to enforce.
+        #[arg(value_enum)]
+        mode: BackendMode,
+    },
+    /// Clear configured backend mode (reverts to `auto` unless overridden at another scope).
+    Clear,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BackendCommand {
+    /// Connect to a Zcash backend endpoint (Zaino, lightwalletd, or Zebra JSON-RPC), verify chain identity and consensus branch, and report capabilities.
+    Probe {
+        /// Target Zcash network to verify against (defaults to wallet network when --wallet is provided, otherwise main).
+        #[arg(long, value_enum)]
+        network: Option<WalletNetwork>,
+        /// Optional explicit endpoint URL to probe (overrides --lwd / configured endpoints; required for regtest Zebra RPC).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Optional file containing `user:password` Basic auth credentials for Zebra JSON-RPC.
+        #[arg(long, env = "ZECLI_ZEBRA_RPC_COOKIE_FILE")]
+        rpc_cookie_file: Option<PathBuf>,
+    },
+    /// Display the Zcash network upgrade schedule (Overwinter through NU6.3/Ironwood, NU7, NU8) and ZIP-218 expiry delta from librustzcash.
+    Upgrades {
+        /// Target Zcash network.
+        #[arg(long, value_enum, default_value_t = WalletNetwork::Main)]
+        network: WalletNetwork,
+        /// Optional block height to inspect active and next scheduled upgrade.
+        #[arg(long)]
+        height: Option<u32>,
     },
 }
 

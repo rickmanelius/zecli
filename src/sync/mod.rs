@@ -1,18 +1,21 @@
+pub mod backend;
 pub mod enhance;
 pub mod lwd;
 pub mod proxy;
 pub mod scanner;
 pub mod tor;
 pub mod transparent;
+pub mod zebra;
 
 use crate::config::WalletNetwork;
 use crate::error::{Result, ZecliError};
 use crate::output::format_zatoshis;
 use crate::sanitize::sanitize_untrusted_text;
 use crate::storage::db::{NetworkParams, ZecliWalletDb};
+use crate::sync::backend::BackendMode;
 use crate::sync::enhance::verify_fetched_transaction;
 use crate::sync::lwd::{
-    ConnectedLwdMeta, LwdClient, connect_verified_lwd, connect_verified_lwd_with_fallback,
+    ConnectedLwdMeta, LwdClient, connect_verified_backend_with_fallback, connect_verified_lwd,
 };
 use crate::sync::scanner::{
     MAX_BLOCK_BATCH_BYTES, MAX_SUBTREE_ROOTS, download_blocks_bounded, fetch_subtree_roots_bounded,
@@ -223,6 +226,36 @@ pub async fn sync_wallet_from_lwd(
     Ok(status)
 }
 
+/// Connect to an ordered list of user-configured lightwalletd/Zaino endpoints with full identity,
+/// monotonic tip, and `backend_mode` verification, then sync through the single verified server.
+pub async fn sync_wallet_from_backend_endpoints(
+    wallet_name: &str,
+    network: WalletNetwork,
+    birthday_height: u32,
+    endpoints: &[String],
+    transport: &NetworkTransport,
+    backend_mode: BackendMode,
+    wdb: &mut ZecliWalletDb,
+) -> Result<(WalletSyncStatus, ConnectedLwdMeta)> {
+    let current_tip = wdb
+        .chain_height()
+        .map_err(|e| ZecliError::Storage(format!("failed to read local chain height: {e}")))?
+        .map(u32::from)
+        .unwrap_or(0);
+    let (mut client, _info, meta) = connect_verified_backend_with_fallback(
+        endpoints,
+        network,
+        current_tip,
+        transport,
+        backend_mode,
+    )
+    .await?;
+    let mut status =
+        sync_wallet_with_client(wallet_name, network, birthday_height, &mut client, wdb).await?;
+    status.lwd_endpoint = Some(meta.endpoint.clone());
+    Ok((status, meta))
+}
+
 /// Connect to an ordered list of user-configured lightwalletd endpoints with full identity and
 /// monotonic tip verification, then sync through the single verified server (no mid-sync switching).
 pub async fn sync_wallet_from_lwd_endpoints(
@@ -233,17 +266,16 @@ pub async fn sync_wallet_from_lwd_endpoints(
     transport: &NetworkTransport,
     wdb: &mut ZecliWalletDb,
 ) -> Result<(WalletSyncStatus, ConnectedLwdMeta)> {
-    let current_tip = wdb
-        .chain_height()
-        .map_err(|e| ZecliError::Storage(format!("failed to read local chain height: {e}")))?
-        .map(u32::from)
-        .unwrap_or(0);
-    let (mut client, _info, meta) =
-        connect_verified_lwd_with_fallback(endpoints, network, current_tip, transport).await?;
-    let mut status =
-        sync_wallet_with_client(wallet_name, network, birthday_height, &mut client, wdb).await?;
-    status.lwd_endpoint = Some(meta.endpoint.clone());
-    Ok((status, meta))
+    sync_wallet_from_backend_endpoints(
+        wallet_name,
+        network,
+        birthday_height,
+        endpoints,
+        transport,
+        BackendMode::Auto,
+        wdb,
+    )
+    .await
 }
 
 /// Hardened sync loop driven strictly through `LwdClient`:

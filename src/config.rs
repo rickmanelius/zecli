@@ -1,6 +1,8 @@
 use crate::error::{Result, ZecliError};
 use crate::fs_security::{ensure_private_dir, reject_if_symlink, write_private_file_atomic};
 use crate::storage::lock::{LockKind, WalletLock};
+use crate::sync::backend::BackendMode;
+use crate::sync::zebra::{DEFAULT_LOCAL_ZEBRA_MAINNET_RPC, DEFAULT_LOCAL_ZEBRA_TESTNET_RPC};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -40,6 +42,14 @@ impl WalletNetwork {
         match self {
             WalletNetwork::Main => Some(DEFAULT_MAINNET_LWD),
             WalletNetwork::Test => Some(DEFAULT_TESTNET_LWD),
+            WalletNetwork::Regtest => None,
+        }
+    }
+
+    pub fn default_zebra_rpc_url(self) -> Option<&'static str> {
+        match self {
+            WalletNetwork::Main => Some(DEFAULT_LOCAL_ZEBRA_MAINNET_RPC),
+            WalletNetwork::Test => Some(DEFAULT_LOCAL_ZEBRA_TESTNET_RPC),
             WalletNetwork::Regtest => None,
         }
     }
@@ -236,12 +246,30 @@ pub fn resolve_lwd_endpoints(
     Ok(validated)
 }
 
+/// Resolve effective backend mode with explicit precedence:
+/// 1. CLI `--backend` / `ZECLI_BACKEND`
+/// 2. Per-wallet configured backend
+/// 3. Global `<data_dir>/config.json` backend
+/// 4. Default `BackendMode::Auto`
+pub fn resolve_backend_mode(
+    cli_backend: Option<BackendMode>,
+    wallet_backend: Option<BackendMode>,
+    global_backend: Option<BackendMode>,
+) -> BackendMode {
+    cli_backend
+        .or(wallet_backend)
+        .or(global_backend)
+        .unwrap_or(BackendMode::Auto)
+}
+
 /// Non-secret global zecli configuration stored in `<data_dir>/config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GlobalConfig {
     pub version: u8,
     #[serde(default)]
     pub lwd_endpoints: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<BackendMode>,
 }
 
 impl Default for GlobalConfig {
@@ -249,6 +277,7 @@ impl Default for GlobalConfig {
         Self {
             version: 1,
             lwd_endpoints: BTreeMap::new(),
+            backend: None,
         }
     }
 }
@@ -327,5 +356,17 @@ impl GlobalConfig {
 
     pub fn clear_endpoints(&mut self, network: WalletNetwork) {
         self.lwd_endpoints.remove(network.as_str());
+    }
+
+    pub fn backend_mode(&self) -> Option<BackendMode> {
+        self.backend
+    }
+
+    pub fn set_backend(&mut self, mode: BackendMode) {
+        self.backend = Some(mode);
+    }
+
+    pub fn clear_backend(&mut self) {
+        self.backend = None;
     }
 }

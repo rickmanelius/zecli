@@ -3,7 +3,7 @@ use crate::error::{Result, ZecliError};
 use crate::output::format_zatoshis;
 use crate::policy::ledger::rolling_24h_spend_zatoshis;
 use crate::policy::rules::{evaluate_policy, load_policy};
-use crate::sync::scanner::compute_bounded_expiry_height;
+use crate::sync::scanner::compute_bounded_expiry_height_for_network;
 use crate::wallet::address::{ParsedAddress, parse_address};
 use chrono::Utc;
 use rusqlite::Connection;
@@ -163,7 +163,8 @@ pub fn build_send_preview(
 ) -> Result<SendPreview> {
     let parsed =
         validate_recipient_and_memo(&input.recipient, input.network, input.memo.as_deref())?;
-    let expiry = compute_bounded_expiry_height(reported_tip, min_target_height)?;
+    let expiry =
+        compute_bounded_expiry_height_for_network(reported_tip, min_target_height, input.network)?;
     let (amount_zat, total_debit_zat) =
         resolve_send_amount(spendable_zat, input.amount, estimated_fee_zat)?;
 

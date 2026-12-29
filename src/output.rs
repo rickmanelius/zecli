@@ -13,11 +13,19 @@ pub struct JsonMeta {
     pub lwd_fallback_used: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend_indexer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend_node: Option<String>,
 }
 
 impl JsonMeta {
     pub fn is_empty(&self) -> bool {
-        self.lwd_endpoint.is_none() && self.lwd_fallback_used.is_none() && self.transport.is_none()
+        self.lwd_endpoint.is_none()
+            && self.lwd_fallback_used.is_none()
+            && self.transport.is_none()
+            && self.backend_indexer.is_none()
+            && self.backend_node.is_none()
     }
 }
 

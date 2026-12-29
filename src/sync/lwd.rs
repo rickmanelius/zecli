@@ -2,6 +2,10 @@ use crate::config::{WalletNetwork, validate_lwd_url};
 use crate::error::{Result, ZecliError};
 use crate::sanitize::sanitize_untrusted_text;
 use crate::storage::db::NetworkParams;
+use crate::sync::backend::{
+    BackendDescriptor, BackendMode, classify_lightd_info, enforce_backend_mode,
+    parse_consensus_branch_id,
+};
 use crate::sync::proxy::connect_channel_with_transport;
 use crate::sync::scanner::validate_wire_height;
 use crate::sync::tor::NetworkTransport;
@@ -237,31 +241,7 @@ pub fn verify_server_info(info: &LightdInfo, network: WalletNetwork) -> Result<(
         }
     }
 
-    if info.consensus_branch_id.len() != 8
-        || !info
-            .consensus_branch_id
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit())
-    {
-        return Err(ZecliError::Network(format!(
-            "lightwalletd reported invalid consensus_branch_id '{}'",
-            sanitize_untrusted_text(&info.consensus_branch_id)
-        )));
-    }
-    let branch_val = u32::from_str_radix(&info.consensus_branch_id, 16).map_err(|_| {
-        ZecliError::Network("lightwalletd reported non-hex consensus_branch_id".into())
-    })?;
-    if branch_val == 0 {
-        return Err(ZecliError::Network(
-            "lightwalletd reported zero consensus_branch_id".into(),
-        ));
-    }
-    let reported_branch = BranchId::try_from(branch_val).map_err(|_| {
-        ZecliError::Network(format!(
-            "lightwalletd reported unknown consensus_branch_id '{}'",
-            sanitize_untrusted_text(&info.consensus_branch_id)
-        ))
-    })?;
+    let (reported_branch, _) = parse_consensus_branch_id(&info.consensus_branch_id)?;
 
     if info.block_height > 0 && network != WalletNetwork::Regtest {
         let h = u32::try_from(info.block_height).map_err(|_| {
@@ -287,13 +267,14 @@ pub fn map_grpc_error(context: &str, status: tonic::Status) -> ZecliError {
     ZecliError::Network(format!("{context}: {} ({})", clean_msg, status.code()))
 }
 
-/// Metadata identifying which verified lightwalletd endpoint handled a request.
+/// Metadata identifying which verified Zcash compact-block endpoint handled a request.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ConnectedLwdMeta {
     pub endpoint: String,
     pub attempted_endpoints: Vec<String>,
     pub fallback_used: bool,
     pub transport: &'static str,
+    pub descriptor: BackendDescriptor,
 }
 
 /// Verify both full server identity (chain_name, sapling_activation_height, consensus_branch_id)
@@ -322,13 +303,15 @@ pub fn verify_fallback_server(
     Ok(tip_u32)
 }
 
-/// Try each user-configured lightwalletd endpoint in explicit order until one connects and passes
-/// full identity + monotonic tip verification. Never switches servers silently mid-operation.
-pub async fn select_verified_lwd_from_candidates<C, F, Fut>(
+/// Try each user-configured compact-block gRPC endpoint in explicit order until one connects and
+/// passes full identity, monotonic tip, and `backend_mode` verification. Never switches servers
+/// silently mid-operation.
+pub async fn select_verified_backend_from_candidates<C, F, Fut>(
     endpoints: &[String],
     network: WalletNetwork,
     min_tip_height: u32,
     transport_label: &'static str,
+    backend_mode: BackendMode,
     mut connect_one: F,
 ) -> Result<(C, LightdInfo, ConnectedLwdMeta)>
 where
@@ -336,9 +319,15 @@ where
     F: FnMut(Url) -> Fut,
     Fut: Future<Output = Result<C>>,
 {
+    if !backend_mode.supports_compact_block_sync() {
+        return Err(ZecliError::Usage(
+            "direct --backend zebra uses Zebra JSON-RPC and does not serve CompactTxStreamer gRPC compact blocks; point --backend zaino at a Zaino indexer backed by Zebra, or run `zecli backend probe --backend zebra`".into(),
+        ));
+    }
+
     if endpoints.is_empty() {
         return Err(ZecliError::Usage(format!(
-            "no lightwalletd endpoints configured for {}",
+            "no lightwalletd/Zaino endpoints configured for {}",
             network.as_str()
         )));
     }
@@ -390,7 +379,29 @@ where
             }
         };
 
-        if let Err(e) = verify_fallback_server(&info, latest.height, network, min_tip_height) {
+        let tip_u32 = match verify_fallback_server(&info, latest.height, network, min_tip_height) {
+            Ok(h) => h,
+            Err(e) => {
+                failures.push(format!(
+                    "{endpoint_str}: {}",
+                    sanitize_untrusted_text(&e.to_string())
+                ));
+                continue;
+            }
+        };
+
+        let descriptor = match classify_lightd_info(&endpoint_str, &info, network, tip_u32) {
+            Ok(d) => d,
+            Err(e) => {
+                failures.push(format!(
+                    "{endpoint_str}: {}",
+                    sanitize_untrusted_text(&e.to_string())
+                ));
+                continue;
+            }
+        };
+
+        if let Err(e) = enforce_backend_mode(backend_mode, &descriptor) {
             failures.push(format!(
                 "{endpoint_str}: {}",
                 sanitize_untrusted_text(&e.to_string())
@@ -403,34 +414,80 @@ where
             attempted_endpoints: attempted,
             fallback_used: idx > 0,
             transport: transport_label,
+            descriptor,
         };
         return Ok((client, info, meta));
     }
 
     Err(ZecliError::Network(format!(
-        "all {} configured lightwalletd endpoint(s) failed: {}",
+        "all {} configured endpoint(s) failed under backend mode '{}': {}",
         endpoints.len(),
+        backend_mode.as_str(),
         failures.join("; ")
     )))
 }
 
-/// Connect to an explicit ordered list of lightwalletd endpoints over `transport`, requiring full
-/// server identity checks and monotonic tip checks before accepting any endpoint.
+/// Try each user-configured lightwalletd/Zaino endpoint in explicit order under `BackendMode::Auto`.
+pub async fn select_verified_lwd_from_candidates<C, F, Fut>(
+    endpoints: &[String],
+    network: WalletNetwork,
+    min_tip_height: u32,
+    transport_label: &'static str,
+    connect_one: F,
+) -> Result<(C, LightdInfo, ConnectedLwdMeta)>
+where
+    C: LwdClient,
+    F: FnMut(Url) -> Fut,
+    Fut: Future<Output = Result<C>>,
+{
+    select_verified_backend_from_candidates(
+        endpoints,
+        network,
+        min_tip_height,
+        transport_label,
+        BackendMode::Auto,
+        connect_one,
+    )
+    .await
+}
+
+/// Connect to an explicit ordered list of lightwalletd/Zaino endpoints over `transport`, enforcing
+/// full server identity, monotonic tip, and `backend_mode` checks before accepting any endpoint.
+pub async fn connect_verified_backend_with_fallback(
+    endpoints: &[String],
+    network: WalletNetwork,
+    min_tip_height: u32,
+    transport: &NetworkTransport,
+    backend_mode: BackendMode,
+) -> Result<(GrpcLwdClient, LightdInfo, ConnectedLwdMeta)> {
+    select_verified_backend_from_candidates(
+        endpoints,
+        network,
+        min_tip_height,
+        transport.label(),
+        backend_mode,
+        |url| async move {
+            let channel = connect_channel_with_transport(&url, transport).await?;
+            Ok(GrpcLwdClient::new(channel))
+        },
+    )
+    .await
+}
+
+/// Connect to an explicit ordered list of lightwalletd/Zaino endpoints over `transport` under
+/// `BackendMode::Auto`, requiring full server identity and monotonic tip checks.
 pub async fn connect_verified_lwd_with_fallback(
     endpoints: &[String],
     network: WalletNetwork,
     min_tip_height: u32,
     transport: &NetworkTransport,
 ) -> Result<(GrpcLwdClient, LightdInfo, ConnectedLwdMeta)> {
-    select_verified_lwd_from_candidates(
+    connect_verified_backend_with_fallback(
         endpoints,
         network,
         min_tip_height,
-        transport.label(),
-        |url| async move {
-            let channel = connect_channel_with_transport(&url, transport).await?;
-            Ok(GrpcLwdClient::new(channel))
-        },
+        transport,
+        BackendMode::Auto,
     )
     .await
 }
