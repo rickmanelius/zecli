@@ -1,0 +1,168 @@
+use crate::config::{AuthMode, WalletNetwork, validate_wallet_name};
+use crate::error::{Result, ZecliError};
+use crate::fs_security::{ensure_private_dir, reject_if_symlink, write_private_file_atomic};
+use crate::storage::lock::{LockKind, WalletLock};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Non-secret discovery metadata for a registered wallet (zero seeds, UFVKs, addresses, or balances).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WalletIndexEntry {
+    pub name: String,
+    pub network: WalletNetwork,
+    pub auth_mode: AuthMode,
+    pub is_default: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lwd_url: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WalletIndex {
+    pub version: u8,
+    pub wallets: Vec<WalletIndexEntry>,
+}
+
+impl WalletIndex {
+    pub fn index_path(data_dir: &Path) -> PathBuf {
+        data_dir.join("wallets.json")
+    }
+
+    fn lock_path(data_dir: &Path) -> PathBuf {
+        data_dir.join("wallets.json.lock")
+    }
+
+    pub fn load(data_dir: &Path) -> Result<Self> {
+        let path = Self::index_path(data_dir);
+        reject_if_symlink(&path)?;
+        if !path.exists() {
+            return Ok(Self {
+                version: 1,
+                wallets: Vec::new(),
+            });
+        }
+        let raw = std::fs::read(&path).map_err(|e| {
+            ZecliError::Storage(format!(
+                "failed to read wallet index '{}': {e}",
+                path.display()
+            ))
+        })?;
+        serde_json::from_slice(&raw)
+            .map_err(|e| ZecliError::Storage(format!("corrupted wallet index: {e}")))
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<()> {
+        ensure_private_dir(data_dir)?;
+        let path = Self::index_path(data_dir);
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| ZecliError::Storage(format!("failed to serialize wallet index: {e}")))?;
+        write_private_file_atomic(&path, &bytes)
+    }
+
+    pub fn with_exclusive_lock<F, T>(data_dir: &Path, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut Self) -> Result<T>,
+    {
+        ensure_private_dir(data_dir)?;
+        let _lock = WalletLock::acquire(
+            &Self::lock_path(data_dir),
+            LockKind::Exclusive,
+            Duration::from_secs(5),
+        )?;
+        let mut idx = Self::load(data_dir)?;
+        let result = f(&mut idx)?;
+        idx.save(data_dir)?;
+        Ok(result)
+    }
+
+    pub fn find(&self, name: &str) -> Option<&WalletIndexEntry> {
+        self.wallets.iter().find(|w| w.name == name)
+    }
+
+    pub fn resolve(&self, requested: Option<&str>) -> Result<&WalletIndexEntry> {
+        if let Some(name) = requested {
+            return self
+                .find(name)
+                .ok_or_else(|| ZecliError::NotFound(format!("wallet '{name}' does not exist")));
+        }
+        if let Some(def) = self.wallets.iter().find(|w| w.is_default) {
+            return Ok(def);
+        }
+        if self.wallets.len() == 1 {
+            return Ok(&self.wallets[0]);
+        }
+        if self.wallets.is_empty() {
+            return Err(ZecliError::NotFound(
+                "no wallets exist yet; create one with `zecli wallet create <name>`".into(),
+            ));
+        }
+        Err(ZecliError::Usage(
+            "multiple wallets exist with no default set; specify `--wallet <name>` or set a default".into(),
+        ))
+    }
+
+    pub fn register(
+        &mut self,
+        name: &str,
+        network: WalletNetwork,
+        auth_mode: AuthMode,
+        lwd_url: Option<String>,
+    ) -> Result<WalletIndexEntry> {
+        validate_wallet_name(name)?;
+        if self.find(name).is_some() {
+            return Err(ZecliError::Usage(format!("wallet '{name}' already exists")));
+        }
+        let is_default = self.wallets.is_empty();
+        let entry = WalletIndexEntry {
+            name: name.to_string(),
+            network,
+            auth_mode,
+            is_default,
+            lwd_url,
+            created_at: Utc::now().timestamp(),
+        };
+        self.wallets.push(entry.clone());
+        Ok(entry)
+    }
+
+    pub fn set_default(&mut self, name: &str) -> Result<()> {
+        if self.find(name).is_none() {
+            return Err(ZecliError::NotFound(format!(
+                "wallet '{name}' does not exist"
+            )));
+        }
+        for w in &mut self.wallets {
+            w.is_default = w.name == name;
+        }
+        Ok(())
+    }
+
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        validate_wallet_name(to)?;
+        if self.find(to).is_some() {
+            return Err(ZecliError::Usage(format!("wallet '{to}' already exists")));
+        }
+        let entry = self
+            .wallets
+            .iter_mut()
+            .find(|w| w.name == from)
+            .ok_or_else(|| ZecliError::NotFound(format!("wallet '{from}' does not exist")))?;
+        entry.name = to.to_string();
+        Ok(())
+    }
+
+    pub fn remove(&mut self, name: &str) -> Result<WalletIndexEntry> {
+        let pos = self
+            .wallets
+            .iter()
+            .position(|w| w.name == name)
+            .ok_or_else(|| ZecliError::NotFound(format!("wallet '{name}' does not exist")))?;
+        let removed = self.wallets.remove(pos);
+        if removed.is_default && !self.wallets.is_empty() {
+            self.wallets[0].is_default = true;
+        }
+        Ok(removed)
+    }
+}

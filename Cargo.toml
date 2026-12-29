@@ -1,0 +1,87 @@
+[package]
+name = "zecli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+description = "Cross-platform headless Zcash utility CLI for humans, scripts, and AI agents with encrypted local wallets, hardened lightwalletd sync, and decoupled outbound Near Intents swaps."
+license = "MIT"
+repository = "https://github.com/rickmanelius/zecli"
+homepage = "https://github.com/rickmanelius/zecli"
+keywords = ["zcash", "wallet", "cli", "privacy", "near-intents"]
+categories = ["cryptography::cryptocurrencies", "command-line-utilities"]
+
+[lib]
+name = "zecli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zecli"
+path = "src/main.rs"
+
+[dependencies]
+# CLI and serialization
+clap = { version = "4.5", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+url = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+dirs = "6"
+hex = "0.4"
+base64 = "0.22"
+uuid = { version = "1.1", features = ["v4", "serde"] }
+
+# Security and vault
+zeroize = { version = "1", features = ["derive"] }
+secrecy = "0.8"
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+blake2b_simd = "1"
+rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
+rpassword = "7"
+keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+
+# Async runtime, gRPC, HTTP, and SOCKS5h proxy
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
+tonic = { version = "0.14", default-features = false, features = ["tls-webpki-roots", "tls-ring", "transport"] }
+prost = "0.14"
+tower = "0.5"
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio-socks = "0.5"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
+
+# Encrypted SQLite (SQLCipher unified with zcash_client_sqlite)
+rusqlite = { version = "0.37", features = ["array", "bundled-sqlcipher-vendored-openssl", "time", "uuid", "hooks"] }
+
+# Matched ECC librustzcash crate family (NU8 + Ironwood mainnet compatible)
+bip0039 = "0.12"
+zip32 = "0.3"
+nonempty = "0.11"
+shardtree = "0.8"
+sapling-crypto = { version = "0.10.1", default-features = false, features = ["circuit"] }
+jubjub = "0.11"
+bls12_381 = "0.9"
+zcash_primitives = "0.32.1"
+zcash_address = "0.15.1"
+zcash_keys = { version = "0.18.1", features = ["orchard"] }
+zcash_protocol = "0.12.1"
+zcash_transparent = "0.13.1"
+zcash_script = { version = "0.7.1", default-features = false }
+zcash_client_backend = { version = "0.26.0", features = ["orchard", "transparent-inputs", "lightwalletd-tonic"] }
+zcash_client_sqlite = { version = "0.24.0", features = ["orchard", "transparent-inputs"] }
+orchard = "0.17.0"
+
+[dev-dependencies]
+tempfile = "3"
+assert_cmd = "2"
+predicates = "3"
+wiremock = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+xattr = "1"
+
+[profile.dev]
+opt-level = 3
+
+[profile.dev.package."*"]
+opt-level = 3
