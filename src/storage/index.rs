@@ -14,9 +14,25 @@ pub struct WalletIndexEntry {
     pub network: WalletNetwork,
     pub auth_mode: AuthMode,
     pub is_default: bool,
+    #[serde(default)]
+    pub watch_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lwd_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lwd_fallbacks: Vec<String>,
     pub created_at: i64,
+}
+
+impl WalletIndexEntry {
+    /// Return this wallet's ordered lightwalletd endpoint overrides (primary + fallbacks).
+    pub fn configured_lwd_endpoints(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(ref primary) = self.lwd_url {
+            out.push(primary.clone());
+        }
+        out.extend(self.lwd_fallbacks.iter().cloned());
+        out
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -110,6 +126,18 @@ impl WalletIndex {
         auth_mode: AuthMode,
         lwd_url: Option<String>,
     ) -> Result<WalletIndexEntry> {
+        self.register_with_options(name, network, auth_mode, lwd_url, Vec::new(), false)
+    }
+
+    pub fn register_with_options(
+        &mut self,
+        name: &str,
+        network: WalletNetwork,
+        auth_mode: AuthMode,
+        lwd_url: Option<String>,
+        lwd_fallbacks: Vec<String>,
+        watch_only: bool,
+    ) -> Result<WalletIndexEntry> {
         validate_wallet_name(name)?;
         if self.find(name).is_some() {
             return Err(ZecliError::Usage(format!("wallet '{name}' already exists")));
@@ -120,11 +148,25 @@ impl WalletIndex {
             network,
             auth_mode,
             is_default,
+            watch_only,
             lwd_url,
+            lwd_fallbacks,
             created_at: Utc::now().timestamp(),
         };
         self.wallets.push(entry.clone());
         Ok(entry)
+    }
+
+    pub fn set_lwd_endpoints(&mut self, name: &str, endpoints: Vec<String>) -> Result<()> {
+        let entry = self
+            .wallets
+            .iter_mut()
+            .find(|w| w.name == name)
+            .ok_or_else(|| ZecliError::NotFound(format!("wallet '{name}' does not exist")))?;
+        let mut iter = endpoints.into_iter();
+        entry.lwd_url = iter.next();
+        entry.lwd_fallbacks = iter.collect();
+        Ok(())
     }
 
     pub fn set_default(&mut self, name: &str) -> Result<()> {

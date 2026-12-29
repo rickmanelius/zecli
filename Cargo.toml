@@ -3,12 +3,26 @@ name = "zecli"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"
-description = "Cross-platform headless Zcash utility CLI for humans, scripts, and AI agents with encrypted local wallets, hardened lightwalletd sync, and decoupled outbound Near Intents swaps."
+description = "Cross-platform headless Zcash utility CLI for humans, scripts, and AI agents with encrypted local wallets, hardened lightwalletd sync, and decoupled Near Intents swaps."
 license = "MIT"
+readme = "README.md"
 repository = "https://github.com/rickmanelius/zecli"
 homepage = "https://github.com/rickmanelius/zecli"
 keywords = ["zcash", "wallet", "cli", "privacy", "near-intents"]
 categories = ["cryptography::cryptocurrencies", "command-line-utilities"]
+exclude = [".github/*", "packaging/*", "tests/packaging_contract.rs"]
+
+[features]
+default = []
+embedded-tor = [
+    "dep:arti-client",
+    "dep:tor-rtcompat",
+    "dep:tokio-rustls",
+    "dep:rustls",
+    "dep:webpki-roots",
+    "dep:hyper",
+    "dep:http-body-util",
+]
 
 [lib]
 name = "zecli"
@@ -50,6 +64,15 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 tokio-socks = "0.5"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
 
+# Optional embedded Tor transport (Arti) behind `--features embedded-tor`
+arti-client = { version = "0.46", default-features = false, features = ["tokio", "rustls", "compression"], optional = true }
+tor-rtcompat = { version = "0.46", default-features = false, features = ["tokio", "rustls"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
+hyper = { version = "1", features = ["client", "http1"], optional = true }
+http-body-util = { version = "0.1", optional = true }
+
 # Encrypted SQLite (SQLCipher unified with zcash_client_sqlite)
 rusqlite = { version = "0.37", features = ["array", "bundled-sqlcipher-vendored-openssl", "time", "uuid", "hooks"] }
 
@@ -79,6 +102,9 @@ wiremock = "0.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 xattr = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-permissions = "0.2.4"
 
 [profile.dev]
 opt-level = 3

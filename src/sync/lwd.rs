@@ -2,10 +2,14 @@ use crate::config::{WalletNetwork, validate_lwd_url};
 use crate::error::{Result, ZecliError};
 use crate::sanitize::sanitize_untrusted_text;
 use crate::storage::db::NetworkParams;
-use crate::sync::proxy::connect_channel;
+use crate::sync::proxy::connect_channel_with_transport;
+use crate::sync::scanner::validate_wire_height;
+use crate::sync::tor::NetworkTransport;
+use serde::Serialize;
 use std::future::Future;
 use std::pin::Pin;
 use tonic::transport::Channel;
+use url::Url;
 use zcash_client_backend::proto::compact_formats::CompactBlock;
 use zcash_client_backend::proto::service::compact_tx_streamer_client::CompactTxStreamerClient;
 use zcash_client_backend::proto::service::{
@@ -283,16 +287,166 @@ pub fn map_grpc_error(context: &str, status: tonic::Status) -> ZecliError {
     ZecliError::Network(format!("{context}: {} ({})", clean_msg, status.code()))
 }
 
-/// Connect to a lightwalletd server, enforcing TLS and verifying server network identity.
+/// Metadata identifying which verified lightwalletd endpoint handled a request.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ConnectedLwdMeta {
+    pub endpoint: String,
+    pub attempted_endpoints: Vec<String>,
+    pub fallback_used: bool,
+    pub transport: &'static str,
+}
+
+/// Verify both full server identity (chain_name, sapling_activation_height, consensus_branch_id)
+/// and monotonic tip height against `min_tip_height` before accepting a primary or fallback server.
+pub fn verify_fallback_server(
+    info: &LightdInfo,
+    reported_tip: u64,
+    network: WalletNetwork,
+    min_tip_height: u32,
+) -> Result<u32> {
+    verify_server_info(info, network)?;
+    let tip_u32 = validate_wire_height(reported_tip)?;
+    if tip_u32 < min_tip_height {
+        return Err(ZecliError::Network(format!(
+            "lightwalletd reported regressed tip height {tip_u32} below local monotonic height {min_tip_height}"
+        )));
+    }
+    if info.block_height > 0 {
+        let info_h = validate_wire_height(info.block_height)?;
+        if info_h < min_tip_height {
+            return Err(ZecliError::Network(format!(
+                "lightwalletd GetLightdInfo block_height {info_h} regressed below local monotonic height {min_tip_height}"
+            )));
+        }
+    }
+    Ok(tip_u32)
+}
+
+/// Try each user-configured lightwalletd endpoint in explicit order until one connects and passes
+/// full identity + monotonic tip verification. Never switches servers silently mid-operation.
+pub async fn select_verified_lwd_from_candidates<C, F, Fut>(
+    endpoints: &[String],
+    network: WalletNetwork,
+    min_tip_height: u32,
+    transport_label: &'static str,
+    mut connect_one: F,
+) -> Result<(C, LightdInfo, ConnectedLwdMeta)>
+where
+    C: LwdClient,
+    F: FnMut(Url) -> Fut,
+    Fut: Future<Output = Result<C>>,
+{
+    if endpoints.is_empty() {
+        return Err(ZecliError::Usage(format!(
+            "no lightwalletd endpoints configured for {}",
+            network.as_str()
+        )));
+    }
+
+    // Validate every endpoint URL upfront so misconfiguration (such as plaintext http:// on mainnet)
+    // always fails deterministically with ExitCode::Usage.
+    let mut validated = Vec::with_capacity(endpoints.len());
+    for raw in endpoints {
+        validated.push(validate_lwd_url(raw, network)?);
+    }
+
+    let mut attempted = Vec::with_capacity(validated.len());
+    let mut failures = Vec::new();
+
+    for (idx, url) in validated.into_iter().enumerate() {
+        let endpoint_str = url.to_string();
+        attempted.push(endpoint_str.clone());
+
+        let mut client = match connect_one(url).await {
+            Ok(c) => c,
+            Err(e) => {
+                failures.push(format!(
+                    "{endpoint_str}: {}",
+                    sanitize_untrusted_text(&e.to_string())
+                ));
+                continue;
+            }
+        };
+
+        let info = match client.get_lightd_info().await {
+            Ok(i) => i,
+            Err(e) => {
+                failures.push(format!(
+                    "{endpoint_str}: {}",
+                    sanitize_untrusted_text(&e.to_string())
+                ));
+                continue;
+            }
+        };
+
+        let latest = match client.get_latest_block().await {
+            Ok(b) => b,
+            Err(e) => {
+                failures.push(format!(
+                    "{endpoint_str}: {}",
+                    sanitize_untrusted_text(&e.to_string())
+                ));
+                continue;
+            }
+        };
+
+        if let Err(e) = verify_fallback_server(&info, latest.height, network, min_tip_height) {
+            failures.push(format!(
+                "{endpoint_str}: {}",
+                sanitize_untrusted_text(&e.to_string())
+            ));
+            continue;
+        }
+
+        let meta = ConnectedLwdMeta {
+            endpoint: endpoint_str,
+            attempted_endpoints: attempted,
+            fallback_used: idx > 0,
+            transport: transport_label,
+        };
+        return Ok((client, info, meta));
+    }
+
+    Err(ZecliError::Network(format!(
+        "all {} configured lightwalletd endpoint(s) failed: {}",
+        endpoints.len(),
+        failures.join("; ")
+    )))
+}
+
+/// Connect to an explicit ordered list of lightwalletd endpoints over `transport`, requiring full
+/// server identity checks and monotonic tip checks before accepting any endpoint.
+pub async fn connect_verified_lwd_with_fallback(
+    endpoints: &[String],
+    network: WalletNetwork,
+    min_tip_height: u32,
+    transport: &NetworkTransport,
+) -> Result<(GrpcLwdClient, LightdInfo, ConnectedLwdMeta)> {
+    select_verified_lwd_from_candidates(
+        endpoints,
+        network,
+        min_tip_height,
+        transport.label(),
+        |url| async move {
+            let channel = connect_channel_with_transport(&url, transport).await?;
+            Ok(GrpcLwdClient::new(channel))
+        },
+    )
+    .await
+}
+
+/// Connect to a single lightwalletd server, enforcing TLS and verifying server network identity.
 pub async fn connect_verified_lwd(
     url_raw: &str,
     network: WalletNetwork,
     proxy: Option<&str>,
 ) -> Result<(GrpcLwdClient, LightdInfo)> {
-    let url = validate_lwd_url(url_raw, network)?;
-    let channel = connect_channel(&url, proxy).await?;
-    let mut client = GrpcLwdClient::new(channel);
-    let info = client.get_lightd_info().await?;
-    verify_server_info(&info, network)?;
+    let transport = match proxy {
+        Some(p) => NetworkTransport::Socks5h(p.to_string()),
+        None => NetworkTransport::Direct,
+    };
+    let endpoints = vec![url_raw.to_string()];
+    let (client, info, _meta) =
+        connect_verified_lwd_with_fallback(&endpoints, network, 0, &transport).await?;
     Ok((client, info))
 }

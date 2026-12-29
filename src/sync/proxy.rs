@@ -1,10 +1,23 @@
 use crate::config::validate_proxy_url;
 use crate::error::{Result, ZecliError};
+use crate::sync::tor::NetworkTransport;
 use hyper_util::rt::TokioIo;
 use tokio_socks::tcp::Socks5Stream;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Uri};
 use tower::service_fn;
 use url::Url;
+
+/// Build a hardened tonic Channel over the selected shared NetworkTransport (direct, SOCKS5h, or embedded Arti Tor).
+pub async fn connect_channel_with_transport(
+    target: &Url,
+    transport: &NetworkTransport,
+) -> Result<Channel> {
+    match transport {
+        NetworkTransport::Direct => connect_channel(target, None).await,
+        NetworkTransport::Socks5h(proxy) => connect_channel(target, Some(proxy.as_str())).await,
+        NetworkTransport::EmbeddedTor(tor) => tor.connect_grpc_channel(target).await,
+    }
+}
 
 /// Build a hardened tonic Channel using pure-Rust TLS (rustls + ring + webpki-roots),
 /// optionally tunneling over a SOCKS5h/Tor proxy while letting tonic perform TLS + SNI over the proxied TCP stream.

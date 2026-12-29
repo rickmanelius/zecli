@@ -5,6 +5,7 @@ use crate::sanitize::sanitize_untrusted_text;
 use crate::swap::{
     BoxFuture, SwapProvider, SwapQuote, SwapQuoteRequest, SwapStatusResponse, SwapToken, SwapType,
 };
+use crate::sync::tor::{NetworkTransport, TorTransport};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -17,7 +18,8 @@ pub const ENV_NEAR_INTENTS_JWT: &str = "ZECLI_NEAR_INTENTS_JWT";
 #[derive(Clone)]
 pub struct NearIntentsClient {
     base_url: Url,
-    http: reqwest::Client,
+    http: Option<reqwest::Client>,
+    tor: Option<TorTransport>,
     jwt: Option<Zeroizing<String>>,
 }
 
@@ -25,6 +27,7 @@ impl std::fmt::Debug for NearIntentsClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NearIntentsClient")
             .field("base_url", &self.base_url.as_str())
+            .field("uses_embedded_tor", &self.tor.is_some())
             .field("jwt", &self.jwt.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
@@ -36,31 +39,61 @@ impl NearIntentsClient {
         proxy: Option<&str>,
         jwt_file: Option<&Path>,
     ) -> Result<Self> {
+        let transport = match proxy {
+            Some(p) => NetworkTransport::Socks5h(validate_proxy_url(p)?.to_string()),
+            None => NetworkTransport::Direct,
+        };
+        Self::with_transport(base_url_override, &transport, jwt_file)
+    }
+
+    pub fn with_transport(
+        base_url_override: Option<&str>,
+        transport: &NetworkTransport,
+        jwt_file: Option<&Path>,
+    ) -> Result<Self> {
         let raw_url = base_url_override.unwrap_or(DEFAULT_NEAR_INTENTS_URL);
         let base_url = validate_1click_url(raw_url)?;
         let jwt = resolve_optional_jwt(jwt_file)?;
 
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(45))
-            .https_only(base_url.scheme() == "https");
+        match transport {
+            NetworkTransport::EmbeddedTor(tor) => Ok(Self {
+                base_url,
+                http: None,
+                tor: Some(tor.clone()),
+                jwt,
+            }),
+            NetworkTransport::Direct | NetworkTransport::Socks5h(_) => {
+                let mut builder = reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(15))
+                    .timeout(Duration::from_secs(45))
+                    .https_only(base_url.scheme() == "https");
 
-        if let Some(proxy_raw) = proxy {
-            let proxy_url = validate_proxy_url(proxy_raw)?;
-            let reqwest_proxy = reqwest::Proxy::all(proxy_url.as_str())
-                .map_err(|e| ZecliError::Network(format!("failed to configure HTTP proxy: {e}")))?;
-            builder = builder.proxy(reqwest_proxy);
+                if let NetworkTransport::Socks5h(proxy_raw) = transport {
+                    let proxy_url = validate_proxy_url(proxy_raw)?;
+                    let reqwest_proxy = reqwest::Proxy::all(proxy_url.as_str()).map_err(|e| {
+                        ZecliError::Network(format!("failed to configure HTTP proxy: {e}"))
+                    })?;
+                    builder = builder.proxy(reqwest_proxy);
+                }
+
+                let http = builder.build().map_err(|e| {
+                    ZecliError::Network(format!(
+                        "failed to construct Near Intents HTTP client: {e}"
+                    ))
+                })?;
+
+                Ok(Self {
+                    base_url,
+                    http: Some(http),
+                    tor: None,
+                    jwt,
+                })
+            }
         }
+    }
 
-        let http = builder.build().map_err(|e| {
-            ZecliError::Network(format!("failed to construct Near Intents HTTP client: {e}"))
-        })?;
-
-        Ok(Self {
-            base_url,
-            http,
-            jwt,
-        })
+    pub fn uses_embedded_tor(&self) -> bool {
+        self.tor.is_some()
     }
 
     pub fn is_custom_mock_url(&self) -> bool {
@@ -83,6 +116,98 @@ impl NearIntentsClient {
         self.base_url
             .join(path)
             .map_err(|e| ZecliError::Usage(format!("invalid 1Click path '{path}': {e}")))
+    }
+
+    async fn send_get(&self, url: Url, context: &str) -> Result<String> {
+        let headers = self.auth_headers()?;
+        if let Some(ref tor) = self.tor {
+            let (status, body) = tor.http_request("GET", &url, &headers, None).await?;
+            if !(200..300).contains(&status) {
+                return Err(ZecliError::Network(format!(
+                    "Near Intents {context} returned HTTP {status}: {}",
+                    sanitize_untrusted_text(&body)
+                )));
+            }
+            return Ok(body);
+        }
+
+        let http = self.http.as_ref().ok_or_else(|| {
+            ZecliError::Network("Near Intents HTTP client is uninitialized".into())
+        })?;
+        let resp = http.get(url).headers(headers).send().await.map_err(|e| {
+            ZecliError::Network(format!(
+                "Near Intents {context} request failed: {}",
+                sanitize_untrusted_text(&e.to_string())
+            ))
+        })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ZecliError::Network(format!(
+                "Near Intents {context} returned HTTP {status}: {}",
+                sanitize_untrusted_text(&body)
+            )));
+        }
+        resp.text().await.map_err(|e| {
+            ZecliError::Network(format!(
+                "failed to read Near Intents {context} body: {}",
+                sanitize_untrusted_text(&e.to_string())
+            ))
+        })
+    }
+
+    async fn send_post_json<B: Serialize>(
+        &self,
+        url: Url,
+        payload: &B,
+        context: &str,
+    ) -> Result<String> {
+        let headers = self.auth_headers()?;
+        let body_bytes = serde_json::to_vec(payload).map_err(|e| {
+            ZecliError::Usage(format!("failed to serialize Near Intents {context}: {e}"))
+        })?;
+        if let Some(ref tor) = self.tor {
+            let (status, body) = tor
+                .http_request("POST", &url, &headers, Some(body_bytes))
+                .await?;
+            if !(200..300).contains(&status) {
+                return Err(ZecliError::Network(format!(
+                    "Near Intents {context} returned HTTP {status}: {}",
+                    sanitize_untrusted_text(&body)
+                )));
+            }
+            return Ok(body);
+        }
+
+        let http = self.http.as_ref().ok_or_else(|| {
+            ZecliError::Network("Near Intents HTTP client is uninitialized".into())
+        })?;
+        let resp = http
+            .post(url)
+            .headers(headers)
+            .body(body_bytes)
+            .send()
+            .await
+            .map_err(|e| {
+                ZecliError::Network(format!(
+                    "Near Intents {context} request failed: {}",
+                    sanitize_untrusted_text(&e.to_string())
+                ))
+            })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ZecliError::Network(format!(
+                "Near Intents {context} returned HTTP {status}: {}",
+                sanitize_untrusted_text(&body)
+            )));
+        }
+        resp.text().await.map_err(|e| {
+            ZecliError::Network(format!(
+                "failed to read Near Intents {context} body: {}",
+                sanitize_untrusted_text(&e.to_string())
+            ))
+        })
     }
 }
 
@@ -158,6 +283,7 @@ struct WireQuoteEnvelope {
 struct WireQuoteBody {
     deposit_address: Option<String>,
     amount_in: String,
+    amount_in_formatted: Option<String>,
     amount_out: String,
     amount_out_formatted: Option<String>,
     deadline: Option<String>,
@@ -201,27 +327,8 @@ impl SwapProvider for NearIntentsClient {
     fn list_tokens(&self) -> BoxFuture<'_, Result<Vec<SwapToken>>> {
         Box::pin(async move {
             let url = self.endpoint("/v0/tokens")?;
-            let resp = self
-                .http
-                .get(url)
-                .headers(self.auth_headers()?)
-                .send()
-                .await
-                .map_err(|e| {
-                    ZecliError::Network(format!(
-                        "Near Intents /v0/tokens request failed: {}",
-                        sanitize_untrusted_text(&e.to_string())
-                    ))
-                })?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(ZecliError::Network(format!(
-                    "Near Intents /v0/tokens returned HTTP {status}: {}",
-                    sanitize_untrusted_text(&body)
-                )));
-            }
-            let mut tokens = resp.json::<Vec<SwapToken>>().await.map_err(|e| {
+            let body = self.send_get(url, "/v0/tokens").await?;
+            let mut tokens: Vec<SwapToken> = serde_json::from_str(&body).map_err(|e| {
                 ZecliError::Network(format!("failed to parse Near Intents tokens: {e}"))
             })?;
             for t in &mut tokens {
@@ -251,38 +358,24 @@ impl SwapProvider for NearIntentsClient {
                 deadline: req.deadline_iso.clone(),
             };
 
-            let resp = self
-                .http
-                .post(url)
-                .headers(self.auth_headers()?)
-                .json(&wire)
-                .send()
-                .await
-                .map_err(|e| {
-                    ZecliError::Network(format!(
-                        "Near Intents /v0/quote request failed: {}",
-                        sanitize_untrusted_text(&e.to_string())
-                    ))
-                })?;
-
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(ZecliError::Network(format!(
-                    "Near Intents /v0/quote returned HTTP {status}: {}",
-                    sanitize_untrusted_text(&body)
-                )));
-            }
-
-            let env: WireQuoteEnvelope = resp.json().await.map_err(|e| {
+            let body = self.send_post_json(url, &wire, "/v0/quote").await?;
+            let env: WireQuoteEnvelope = serde_json::from_str(&body).map_err(|e| {
                 ZecliError::Network(format!("failed to parse Near Intents quote response: {e}"))
             })?;
-            let amount_in_zatoshis: u64 = env.quote.amount_in.parse().map_err(|_| {
+
+            // Validate amountIn as unsigned atomic u128 so both 8-decimal ZEC and 18-decimal EVM tokens work cleanly.
+            let amount_in_clean = sanitize_untrusted_text(env.quote.amount_in.trim());
+            let amount_in_u128: u128 = amount_in_clean.parse().map_err(|_| {
                 ZecliError::Network(format!(
-                    "Near Intents returned invalid atomic ZEC amountIn '{}'",
-                    sanitize_untrusted_text(&env.quote.amount_in)
+                    "Near Intents returned invalid atomic amountIn '{amount_in_clean}'"
                 ))
             })?;
+            if amount_in_u128 == 0 {
+                return Err(ZecliError::Network(
+                    "Near Intents quote returned zero amountIn".into(),
+                ));
+            }
+            let amount_in_zatoshis = u64::try_from(amount_in_u128).ok();
 
             let deadline_iso = match env.quote.deadline {
                 Some(d) => sanitize_untrusted_text(&d),
@@ -298,6 +391,11 @@ impl SwapProvider for NearIntentsClient {
                 deposit_address: env
                     .quote
                     .deposit_address
+                    .map(|s| sanitize_untrusted_text(&s)),
+                amount_in_atomic: amount_in_clean,
+                amount_in_formatted: env
+                    .quote
+                    .amount_in_formatted
                     .map(|s| sanitize_untrusted_text(&s)),
                 amount_in_zatoshis,
                 amount_out_atomic: sanitize_untrusted_text(&env.quote.amount_out),
@@ -316,31 +414,13 @@ impl SwapProvider for NearIntentsClient {
         let txid = txid.to_string();
         Box::pin(async move {
             let url = self.endpoint("/v0/deposit/submit")?;
-            let resp = self
-                .http
-                .post(url)
-                .headers(self.auth_headers()?)
-                .json(&WireDepositSubmit {
-                    tx_hash: txid,
-                    deposit_address,
-                })
-                .send()
-                .await
-                .map_err(|e| {
-                    ZecliError::Network(format!(
-                        "Near Intents /v0/deposit/submit failed: {}",
-                        sanitize_untrusted_text(&e.to_string())
-                    ))
-                })?;
-
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(ZecliError::Network(format!(
-                    "Near Intents /v0/deposit/submit returned HTTP {status}: {}",
-                    sanitize_untrusted_text(&body)
-                )));
-            }
+            let payload = WireDepositSubmit {
+                tx_hash: txid,
+                deposit_address,
+            };
+            let _ = self
+                .send_post_json(url, &payload, "/v0/deposit/submit")
+                .await?;
             Ok(())
         })
     }
@@ -352,29 +432,8 @@ impl SwapProvider for NearIntentsClient {
             url.query_pairs_mut()
                 .append_pair("depositAddress", &deposit_address);
 
-            let resp = self
-                .http
-                .get(url)
-                .headers(self.auth_headers()?)
-                .send()
-                .await
-                .map_err(|e| {
-                    ZecliError::Network(format!(
-                        "Near Intents /v0/status failed: {}",
-                        sanitize_untrusted_text(&e.to_string())
-                    ))
-                })?;
-
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(ZecliError::Network(format!(
-                    "Near Intents /v0/status returned HTTP {status}: {}",
-                    sanitize_untrusted_text(&body)
-                )));
-            }
-
-            let wire: WireStatusResponse = resp.json().await.map_err(|e| {
+            let body = self.send_get(url, "/v0/status").await?;
+            let wire: WireStatusResponse = serde_json::from_str(&body).map_err(|e| {
                 ZecliError::Network(format!("failed to parse Near Intents status response: {e}"))
             })?;
             let (dest_tx, refunded) = match wire.swap_details {

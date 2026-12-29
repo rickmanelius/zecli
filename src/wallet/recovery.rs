@@ -1,6 +1,8 @@
 use crate::error::{Result, ZecliError};
+use crate::fs_security::reject_if_symlink;
 use serde::Serialize;
 use std::io::{BufRead, Write};
+use std::path::Path;
 use zeroize::Zeroizing;
 
 pub const ALT_SCREEN_ENTER: &str = "\x1b[?1049h\x1b[H\x1b[2J";
@@ -35,6 +37,42 @@ pub fn read_mnemonic_from_reader<R: BufRead>(reader: &mut R) -> Result<Zeroizing
         return Err(ZecliError::Usage("recovery phrase cannot be empty".into()));
     }
     Ok(Zeroizing::new(cleaned))
+}
+
+/// Read a Unified Full Viewing Key (UFVK) from a reader into a pre-allocated zeroized buffer.
+pub fn read_ufvk_from_reader<R: BufRead>(reader: &mut R) -> Result<Zeroizing<String>> {
+    let mut buf = Zeroizing::new(String::with_capacity(1024));
+    reader
+        .read_line(&mut buf)
+        .map_err(|e| ZecliError::Usage(format!("failed to read UFVK: {e}")))?;
+    let trimmed = buf.trim();
+    if trimmed.is_empty() {
+        return Err(ZecliError::Usage("UFVK cannot be empty".into()));
+    }
+    Ok(Zeroizing::new(trimmed.to_string()))
+}
+
+/// Read a Unified Full Viewing Key (UFVK) from a non-symlinked file (first non-empty line).
+pub fn read_ufvk_from_file(path: &Path) -> Result<Zeroizing<String>> {
+    reject_if_symlink(path)?;
+    let raw = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| {
+        ZecliError::Usage(format!(
+            "failed to read UFVK file '{}': {e}",
+            path.display()
+        ))
+    })?);
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if line.is_empty() {
+        return Err(ZecliError::Usage(format!(
+            "UFVK file '{}' is empty",
+            path.display()
+        )));
+    }
+    Ok(Zeroizing::new(line.to_string()))
 }
 
 /// Format numbered recovery words cleanly for display.

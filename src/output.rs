@@ -5,11 +5,29 @@ use serde::Serialize;
 pub const SCHEMA_VERSION: &str = "1";
 pub const ZATOSHIS_PER_ZEC: u64 = 100_000_000;
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct JsonMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lwd_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lwd_fallback_used: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+}
+
+impl JsonMeta {
+    pub fn is_empty(&self) -> bool {
+        self.lwd_endpoint.is_none() && self.lwd_fallback_used.is_none() && self.transport.is_none()
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct JsonSuccessEnvelope<T: Serialize> {
     pub schema_version: &'static str,
     pub ok: bool,
     pub data: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta: Option<JsonMeta>,
 }
 
 #[derive(Debug, Serialize)]
@@ -33,10 +51,16 @@ pub struct JsonErrorEnvelope {
 }
 
 pub fn render_json_success<T: Serialize>(data: T) -> String {
+    render_json_success_with_meta(data, None)
+}
+
+pub fn render_json_success_with_meta<T: Serialize>(data: T, meta: Option<JsonMeta>) -> String {
+    let meta = meta.filter(|m| !m.is_empty());
     let envelope = JsonSuccessEnvelope {
         schema_version: SCHEMA_VERSION,
         ok: true,
         data,
+        meta,
     };
     serde_json::to_string(&envelope).unwrap_or_else(|e| {
         format!(

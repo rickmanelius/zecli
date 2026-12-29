@@ -2,6 +2,7 @@ pub mod enhance;
 pub mod lwd;
 pub mod proxy;
 pub mod scanner;
+pub mod tor;
 pub mod transparent;
 
 use crate::config::WalletNetwork;
@@ -10,11 +11,14 @@ use crate::output::format_zatoshis;
 use crate::sanitize::sanitize_untrusted_text;
 use crate::storage::db::{NetworkParams, ZecliWalletDb};
 use crate::sync::enhance::verify_fetched_transaction;
-use crate::sync::lwd::{LwdClient, connect_verified_lwd};
+use crate::sync::lwd::{
+    ConnectedLwdMeta, LwdClient, connect_verified_lwd, connect_verified_lwd_with_fallback,
+};
 use crate::sync::scanner::{
     MAX_BLOCK_BATCH_BYTES, MAX_SUBTREE_ROOTS, download_blocks_bounded, fetch_subtree_roots_bounded,
     monotonic_resubmit_height, validate_wire_height,
 };
+use crate::sync::tor::NetworkTransport;
 use crate::sync::transparent::{fetch_isolated_ephemeral_utxos, verify_utxo_against_tx};
 use crate::wallet::address::primary_account_id;
 use orchard::tree::MerkleHashOrchard;
@@ -101,6 +105,8 @@ pub struct WalletSyncStatus {
     pub birthday_height: u32,
     pub synced_height: Option<u32>,
     pub chain_tip_height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lwd_endpoint: Option<String>,
 }
 
 /// Read current Ironwood + Orchard spendable, pending, transparent, and total balances from the encrypted WalletDb.
@@ -197,6 +203,7 @@ pub fn read_wallet_status(
         birthday_height,
         synced_height,
         chain_tip_height: tip,
+        lwd_endpoint: None,
     })
 }
 
@@ -210,7 +217,33 @@ pub async fn sync_wallet_from_lwd(
     wdb: &mut ZecliWalletDb,
 ) -> Result<WalletSyncStatus> {
     let (mut client, _info) = connect_verified_lwd(lwd_url, network, proxy).await?;
-    sync_wallet_with_client(wallet_name, network, birthday_height, &mut client, wdb).await
+    let mut status =
+        sync_wallet_with_client(wallet_name, network, birthday_height, &mut client, wdb).await?;
+    status.lwd_endpoint = Some(lwd_url.to_string());
+    Ok(status)
+}
+
+/// Connect to an ordered list of user-configured lightwalletd endpoints with full identity and
+/// monotonic tip verification, then sync through the single verified server (no mid-sync switching).
+pub async fn sync_wallet_from_lwd_endpoints(
+    wallet_name: &str,
+    network: WalletNetwork,
+    birthday_height: u32,
+    endpoints: &[String],
+    transport: &NetworkTransport,
+    wdb: &mut ZecliWalletDb,
+) -> Result<(WalletSyncStatus, ConnectedLwdMeta)> {
+    let current_tip = wdb
+        .chain_height()
+        .map_err(|e| ZecliError::Storage(format!("failed to read local chain height: {e}")))?
+        .map(u32::from)
+        .unwrap_or(0);
+    let (mut client, _info, meta) =
+        connect_verified_lwd_with_fallback(endpoints, network, current_tip, transport).await?;
+    let mut status =
+        sync_wallet_with_client(wallet_name, network, birthday_height, &mut client, wdb).await?;
+    status.lwd_endpoint = Some(meta.endpoint.clone());
+    Ok((status, meta))
 }
 
 /// Hardened sync loop driven strictly through `LwdClient`:

@@ -37,3 +37,8 @@ jobs:
 
       - name: Run full test suite
         run: cargo test --all-targets
+
+      - name: Check embedded Tor feature build and tests
+        run: |
+          cargo clippy --all-targets --features embedded-tor -- -D warnings
+          cargo test --features embedded-tor --test tor_transport

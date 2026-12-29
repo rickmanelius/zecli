@@ -50,6 +50,18 @@ fn wallet_db_is_encrypted_ciphertext_at_rest_and_rejects_wrong_key() {
         }
     }
 
+    // Owner-only protected NTFS DACLs on Windows for wallet dir, DB, and -wal/-shm sidecars
+    #[cfg(windows)]
+    {
+        use zecli::fs_security::verify_windows_owner_only_dacl;
+        verify_windows_owner_only_dacl(&paths.dir).unwrap();
+        for p in [&paths.db_path, &paths.wal_path, &paths.shm_path] {
+            if p.exists() {
+                verify_windows_owner_only_dacl(p).unwrap();
+            }
+        }
+    }
+
     // Opening with wrong key must fail with ExitCode::Auth
     let wrong_key = generate_random_key();
     let err = open_encrypted_connection(&paths.db_path, &wrong_key).unwrap_err();
@@ -106,6 +118,13 @@ fn advisory_file_lock_prevents_concurrent_exclusive_contention() {
         Duration::from_secs(1),
     )
     .expect("first exclusive lock succeeds");
+
+    #[cfg(windows)]
+    {
+        use zecli::fs_security::verify_windows_owner_only_dacl;
+        verify_windows_owner_only_dacl(&paths.dir).unwrap();
+        verify_windows_owner_only_dacl(&paths.lock_path).unwrap();
+    }
 
     // Competing exclusive lock must fail with ExitCode::Lock
     let second = WalletLock::acquire(

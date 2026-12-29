@@ -83,6 +83,11 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
         })?;
     }
 
+    #[cfg(windows)]
+    {
+        apply_windows_owner_only_dacl(path, true)?;
+    }
+
     exclude_from_backups(path);
     Ok(())
 }
@@ -105,6 +110,13 @@ pub fn create_private_dir_exclusive(path: &Path) -> Result<()> {
             path.display()
         ))
     })?;
+    #[cfg(windows)]
+    {
+        if let Err(e) = apply_windows_owner_only_dacl(path, true) {
+            let _ = fs::remove_dir(path);
+            return Err(e);
+        }
+    }
     exclude_from_backups(path);
     Ok(())
 }
@@ -123,7 +135,8 @@ pub fn reject_intermediate_symlinks(root: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Enforce 0600 permissions on sensitive files (DB, -wal, -shm, vault, lock) while refusing symlinks.
+/// Enforce owner-only permissions (0600 on Unix, protected owner-only NTFS DACL on Windows)
+/// on sensitive files (DB, -wal, -shm, vault, lock) while refusing symlinks.
 pub fn tighten_private_file(path: &Path) -> Result<()> {
     reject_if_symlink(path)?;
     if !path.exists() {
@@ -139,10 +152,15 @@ pub fn tighten_private_file(path: &Path) -> Result<()> {
             ))
         })?;
     }
+    #[cfg(windows)]
+    {
+        apply_windows_owner_only_dacl(path, false)?;
+    }
     Ok(())
 }
 
-/// Atomically write a private file with 0600 creation mode on Unix, rejecting symlink targets.
+/// Atomically write a private file with owner-only permissions (0600 on Unix, protected owner-only
+/// NTFS DACL on Windows), rejecting symlink targets.
 pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     reject_if_symlink(path)?;
     let parent = path.parent().ok_or_else(|| {
@@ -172,6 +190,15 @@ pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         ))
     })?;
 
+    #[cfg(windows)]
+    {
+        if let Err(e) = apply_windows_owner_only_dacl(&tmp_path, false) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    }
+
     if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         let _ = fs::remove_file(&tmp_path);
         return Err(ZecliError::Storage(format!(
@@ -190,7 +217,171 @@ pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Apply a protected owner-only NTFS DACL (blocking inheritance and granting FILE_ALL_ACCESS
+/// solely to the object's current owner SID) using safe Windows security descriptor wrappers.
+#[cfg(windows)]
+pub fn apply_windows_owner_only_dacl(path: &Path, is_dir: bool) -> Result<()> {
+    use windows_permissions::constants::{SeObjectType, SecurityInformation};
+    use windows_permissions::wrappers::{
+        ConvertSidToStringSid, ConvertStringSecurityDescriptorToSecurityDescriptor,
+        GetNamedSecurityInfo, SetNamedSecurityInfo,
+    };
+
+    let sd = GetNamedSecurityInfo(
+        path,
+        SeObjectType::SE_FILE_OBJECT,
+        SecurityInformation::Owner,
+    )
+    .map_err(|e| {
+        ZecliError::Storage(format!(
+            "failed to query Windows owner SID for '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let owner_sid = sd.owner().ok_or_else(|| {
+        ZecliError::Storage(format!(
+            "Windows security descriptor for '{}' has no owner SID",
+            path.display()
+        ))
+    })?;
+    let owner_sid_str = ConvertSidToStringSid(owner_sid)
+        .map_err(|e| {
+            ZecliError::Storage(format!(
+                "failed to format Windows owner SID for '{}': {e}",
+                path.display()
+            ))
+        })?
+        .to_string_lossy()
+        .into_owned();
+
+    // Protected DACL ("D:P") blocks inherited ACEs from parent directories.
+    // Directories grant inheritable FILE_ALL_ACCESS (OICI;FA) to the owner only;
+    // files grant non-inheritable FILE_ALL_ACCESS (FA) to the owner only.
+    let sddl = if is_dir {
+        format!("D:P(A;OICI;FA;;;{owner_sid_str})")
+    } else {
+        format!("D:P(A;;FA;;;{owner_sid_str})")
+    };
+    let desired_sd = ConvertStringSecurityDescriptorToSecurityDescriptor(&sddl).map_err(|e| {
+        ZecliError::Storage(format!(
+            "failed to construct owner-only Windows DACL for '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let dacl = desired_sd.dacl().ok_or_else(|| {
+        ZecliError::Storage(format!(
+            "constructed Windows security descriptor for '{}' is missing DACL",
+            path.display()
+        ))
+    })?;
+
+    SetNamedSecurityInfo(
+        path,
+        SeObjectType::SE_FILE_OBJECT,
+        SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+        None,
+        None,
+        Some(dacl),
+        None,
+    )
+    .map_err(|e| {
+        ZecliError::Storage(format!(
+            "failed to apply owner-only Windows DACL on '{}': {e}",
+            path.display()
+        ))
+    })
+}
+
+/// Verify that a path on Windows has a protected NTFS DACL granting access exclusively to its owner SID.
+#[cfg(windows)]
+pub fn verify_windows_owner_only_dacl(path: &Path) -> Result<()> {
+    use windows_permissions::constants::{
+        AccessRights, AceFlags, AceType, SeObjectType, SecurityInformation,
+    };
+    use windows_permissions::wrappers::{
+        ConvertSecurityDescriptorToStringSecurityDescriptor, GetNamedSecurityInfo,
+    };
+
+    let sd = GetNamedSecurityInfo(
+        path,
+        SeObjectType::SE_FILE_OBJECT,
+        SecurityInformation::Owner | SecurityInformation::Dacl,
+    )
+    .map_err(|e| {
+        ZecliError::Storage(format!(
+            "failed to read Windows DACL for '{}': {e}",
+            path.display()
+        ))
+    })?;
+
+    let owner_sid = sd.owner().ok_or_else(|| {
+        ZecliError::Storage(format!(
+            "Windows object '{}' has no owner SID",
+            path.display()
+        ))
+    })?;
+    let dacl_sddl =
+        ConvertSecurityDescriptorToStringSecurityDescriptor(&sd, SecurityInformation::Dacl)
+            .map_err(|e| {
+                ZecliError::Storage(format!(
+                    "failed to format Windows DACL SDDL for '{}': {e}",
+                    path.display()
+                ))
+            })?
+            .to_string_lossy()
+            .into_owned();
+    if !dacl_sddl.starts_with("D:P") {
+        return Err(ZecliError::Storage(format!(
+            "Windows DACL on '{}' is not protected against inheritance (SDDL: {dacl_sddl})",
+            path.display()
+        )));
+    }
+
+    let dacl = sd.dacl().ok_or_else(|| {
+        ZecliError::Storage(format!("Windows object '{}' has null DACL", path.display()))
+    })?;
+    if dacl.len() != 1 {
+        return Err(ZecliError::Storage(format!(
+            "Windows DACL on '{}' expected exactly 1 owner ACE, found {} (SDDL: {dacl_sddl})",
+            path.display(),
+            dacl.len()
+        )));
+    }
+    let ace = dacl.get_ace(0).ok_or_else(|| {
+        ZecliError::Storage(format!("failed to read ACE 0 on '{}'", path.display()))
+    })?;
+    if ace.ace_type() != AceType::ACCESS_ALLOWED_ACE_TYPE {
+        return Err(ZecliError::Storage(format!(
+            "unexpected ACE type {:?} on '{}'",
+            ace.ace_type(),
+            path.display()
+        )));
+    }
+    if ace.flags().contains(AceFlags::Inherited) {
+        return Err(ZecliError::Storage(format!(
+            "unexpected inherited ACE flag on '{}'",
+            path.display()
+        )));
+    }
+    if ace.sid() != Some(owner_sid) {
+        return Err(ZecliError::Storage(format!(
+            "Windows DACL on '{}' grants access to non-owner SID (SDDL: {dacl_sddl})",
+            path.display()
+        )));
+    }
+    if ace.mask() != AccessRights::FileAllAccess {
+        return Err(ZecliError::Storage(format!(
+            "unexpected Windows access mask {:?} on '{}'",
+            ace.mask(),
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Mark sensitive wallet directories excluded from macOS Time Machine backups.
+/// On Windows and Linux, backup exclusion is documented in README.md because NTFS and POSIX
+/// backup tools (OneDrive, Windows Backup, Borg, restic, rsync) use tool-specific rules.
 pub fn exclude_from_backups(path: &Path) {
     #[cfg(target_os = "macos")]
     {
