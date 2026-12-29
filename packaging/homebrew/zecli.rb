@@ -1,7 +1,7 @@
 class Zecli < Formula
   desc "Cross-platform headless Zcash utility CLI with encrypted local wallets and Near Intents swaps"
   homepage "https://github.com/rickmanelius/zecli"
-  version "0.1.0"
+  version "0.2.0"
   license "MIT"
 
   on_macos do

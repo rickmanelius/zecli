@@ -167,6 +167,7 @@ fn windows_enforces_protected_owner_only_dacls_on_dirs_and_vault_files() {
     let tmp = TempDir::new().unwrap();
     let secure_dir = tmp.path().join("wallets").join("nested");
     ensure_private_dir(&secure_dir).unwrap();
+    reject_if_symlink(&secure_dir).unwrap();
     verify_windows_owner_only_dacl(&tmp.path().join("wallets")).unwrap();
     verify_windows_owner_only_dacl(&secure_dir).unwrap();
 

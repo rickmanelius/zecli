@@ -1,11 +1,11 @@
 {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Cross-platform headless Zcash utility CLI with encrypted local wallets and Near Intents swaps",
   "homepage": "https://github.com/rickmanelius/zecli",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/rickmanelius/zecli/releases/download/v0.1.0/zecli-v0.1.0-x86_64-pc-windows-msvc.zip",
+      "url": "https://github.com/rickmanelius/zecli/releases/download/v0.2.0/zecli-v0.2.0-x86_64-pc-windows-msvc.zip",
       "hash": "REPLACE_WITH_X86_64_PC_WINDOWS_MSVC_SHA256"
     }
   },

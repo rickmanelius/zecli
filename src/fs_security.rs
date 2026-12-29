@@ -98,6 +98,7 @@ pub fn create_private_dir_exclusive(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         reject_if_symlink(parent)?;
     }
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {
