@@ -1,11 +1,15 @@
+use crate::config::WalletNetwork;
 use crate::error::{Result, ZecliError};
+use crate::storage::db::NetworkParams;
 use crate::sync::lwd::LwdClient;
 use prost::Message;
 use zcash_client_backend::proto::compact_formats::CompactBlock;
 use zcash_client_backend::proto::service::{
     BlockId, BlockRange, GetSubtreeRootsArg, ShieldedProtocol, SubtreeRoot,
 };
-use zcash_protocol::consensus::BlockHeight;
+use zcash_protocol::consensus::{
+    BlockHeight, BranchId, MAX_TX_EXPIRY_HEIGHT, default_tx_expiry_delta,
+};
 
 /// Default expiry offset above tip height (40 blocks ~50 minutes).
 pub const SEND_EXPIRY_OFFSET_BLOCKS: u32 = 40;
@@ -28,6 +32,39 @@ pub fn validate_wire_height(raw: u64) -> Result<u32> {
 /// Compute a bounded send expiry height using checked arithmetic and strict skew bounds so a malicious
 /// server cannot push expiry billions of blocks into the future or wrap near u32::MAX.
 pub fn compute_bounded_expiry_height(reported_tip: u64, min_target: u32) -> Result<BlockHeight> {
+    compute_bounded_expiry_height_with_delta(reported_tip, min_target, SEND_EXPIRY_OFFSET_BLOCKS)
+}
+
+/// Compute a network-upgrade-aware bounded send expiry height: automatically switches from
+/// Blossom's 40-block (~50 min) delta to NU7/NU8's 120-block (~50 min at 25s spacing, ZIP 218)
+/// delta according to `zcash_protocol::consensus::default_tx_expiry_delta`, and enforces ZIP-203's
+/// `MAX_TX_EXPIRY_HEIGHT`.
+pub fn compute_bounded_expiry_height_for_network(
+    reported_tip: u64,
+    min_target: u32,
+    network: WalletNetwork,
+) -> Result<BlockHeight> {
+    let tip_u32 = validate_wire_height(reported_tip)?;
+    let base = tip_u32.max(min_target);
+    let params = NetworkParams::from(network);
+    let branch = BranchId::for_height(&params, BlockHeight::from_u32(base));
+    let delta = default_tx_expiry_delta(branch);
+    let expiry = compute_bounded_expiry_height_with_delta(reported_tip, min_target, delta)?;
+    if expiry > MAX_TX_EXPIRY_HEIGHT {
+        return Err(ZecliError::Network(format!(
+            "computed transaction expiry height {} exceeds ZIP-203 MAX_TX_EXPIRY_HEIGHT ({})",
+            u32::from(expiry),
+            u32::from(MAX_TX_EXPIRY_HEIGHT)
+        )));
+    }
+    Ok(expiry)
+}
+
+fn compute_bounded_expiry_height_with_delta(
+    reported_tip: u64,
+    min_target: u32,
+    delta: u32,
+) -> Result<BlockHeight> {
     let tip_u32 = validate_wire_height(reported_tip)?;
     let max_allowed_tip = min_target.saturating_add(MAX_EXPIRY_TIP_SKEW_BLOCKS);
     if tip_u32 > max_allowed_tip {
@@ -36,7 +73,7 @@ pub fn compute_bounded_expiry_height(reported_tip: u64, min_target: u32) -> Resu
         )));
     }
     let base = tip_u32.max(min_target);
-    let expiry = base.checked_add(SEND_EXPIRY_OFFSET_BLOCKS).ok_or_else(|| {
+    let expiry = base.checked_add(delta).ok_or_else(|| {
         ZecliError::Network(format!(
             "transaction expiry height overflow near u32::MAX (base {base})"
         ))

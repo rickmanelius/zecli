@@ -2,6 +2,7 @@ use crate::config::{AuthMode, WalletNetwork, validate_wallet_name};
 use crate::error::{Result, ZecliError};
 use crate::fs_security::{ensure_private_dir, reject_if_symlink, write_private_file_atomic};
 use crate::storage::lock::{LockKind, WalletLock};
+use crate::sync::backend::BackendMode;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -20,6 +21,8 @@ pub struct WalletIndexEntry {
     pub lwd_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lwd_fallbacks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<BackendMode>,
     pub created_at: i64,
 }
 
@@ -151,6 +154,7 @@ impl WalletIndex {
             watch_only,
             lwd_url,
             lwd_fallbacks,
+            backend: None,
             created_at: Utc::now().timestamp(),
         };
         self.wallets.push(entry.clone());
@@ -166,6 +170,16 @@ impl WalletIndex {
         let mut iter = endpoints.into_iter();
         entry.lwd_url = iter.next();
         entry.lwd_fallbacks = iter.collect();
+        Ok(())
+    }
+
+    pub fn set_backend(&mut self, name: &str, backend: Option<BackendMode>) -> Result<()> {
+        let entry = self
+            .wallets
+            .iter_mut()
+            .find(|w| w.name == name)
+            .ok_or_else(|| ZecliError::NotFound(format!("wallet '{name}' does not exist")))?;
+        entry.backend = backend;
         Ok(())
     }
 

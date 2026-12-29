@@ -15,10 +15,12 @@ pub mod sync;
 pub mod wallet;
 
 use crate::cli::{
-    Cli, Command, ConfigCommand, LwdConfigCommand, PolicyCommand, SwapCommand, WalletCommand,
+    BackendCommand, BackendConfigCommand, Cli, Command, ConfigCommand, LwdConfigCommand,
+    PolicyCommand, SwapCommand, WalletCommand,
 };
 use crate::config::{
-    GlobalConfig, resolve_data_dir, resolve_lwd_endpoints, validate_lwd_endpoint_list,
+    GlobalConfig, WalletNetwork, resolve_backend_mode, resolve_data_dir, resolve_lwd_endpoints,
+    validate_lwd_endpoint_list,
 };
 use crate::error::{ExitCode, Result, ZecliError};
 use crate::output::{
@@ -44,10 +46,12 @@ use crate::swap::executor::{
     execute_inbound_swap, execute_outbound_swap,
 };
 use crate::swap::near_intents::NearIntentsClient;
-use crate::sync::lwd::{ConnectedLwdMeta, LwdClient, connect_verified_lwd_with_fallback};
-use crate::sync::scanner::validate_wire_height;
+use crate::sync::backend::{BackendMode, network_upgrade_info, network_upgrade_schedule};
+use crate::sync::lwd::{ConnectedLwdMeta, LwdClient, connect_verified_backend_with_fallback};
+use crate::sync::scanner::{compute_bounded_expiry_height_for_network, validate_wire_height};
 use crate::sync::tor::NetworkTransport;
-use crate::sync::{read_wallet_balance, read_wallet_status, sync_wallet_from_lwd_endpoints};
+use crate::sync::zebra::ZebraRpcClient;
+use crate::sync::{read_wallet_balance, read_wallet_status, sync_wallet_from_backend_endpoints};
 use crate::wallet::address::{
     WalletAddressOutput, derive_ephemeral_transparent_address, derive_new_shielded_address,
     get_default_shielded_address, get_transparent_address, parse_address,
@@ -127,6 +131,8 @@ fn meta_from_lwd(lwd: &ConnectedLwdMeta) -> JsonMeta {
         lwd_endpoint: Some(lwd.endpoint.clone()),
         lwd_fallback_used: Some(lwd.fallback_used),
         transport: Some(lwd.transport.to_string()),
+        backend_indexer: Some(lwd.descriptor.indexer.as_str().to_string()),
+        backend_node: Some(lwd.descriptor.full_node.as_str().to_string()),
     }
 }
 
@@ -137,8 +143,23 @@ fn meta_from_transport(transport: &NetworkTransport) -> Option<JsonMeta> {
             lwd_endpoint: None,
             lwd_fallback_used: None,
             transport: Some(transport.label().to_string()),
+            backend_indexer: None,
+            backend_node: None,
         }),
     }
+}
+
+fn resolve_effective_backend(
+    data_dir: &Path,
+    cli_backend: Option<BackendMode>,
+    wallet_backend: Option<BackendMode>,
+) -> Result<BackendMode> {
+    let global_cfg = GlobalConfig::load(data_dir)?;
+    Ok(resolve_backend_mode(
+        cli_backend,
+        wallet_backend,
+        global_cfg.backend_mode(),
+    ))
 }
 
 fn emit_error(err: &ZecliError, json: bool) {
@@ -205,9 +226,15 @@ async fn dispatch(cli: Cli) -> Result<()> {
                             &[],
                             network,
                         )?;
-                        let (mut client, _, meta) =
-                            connect_verified_lwd_with_fallback(&endpoints, network, 0, &transport)
-                                .await?;
+                        let backend_mode = resolve_effective_backend(&data_dir, cli.backend, None)?;
+                        let (mut client, _, meta) = connect_verified_backend_with_fallback(
+                            &endpoints,
+                            network,
+                            0,
+                            &transport,
+                            backend_mode,
+                        )
+                        .await?;
                         let tip = validate_wire_height(client.get_latest_block().await?.height)?;
                         let bday = tip.saturating_sub(10).max(1);
                         let ts = client
@@ -294,9 +321,16 @@ async fn dispatch(cli: Cli) -> Result<()> {
                             &[],
                             network,
                         )
-                        && let Ok((mut client, _, meta)) =
-                            connect_verified_lwd_with_fallback(&endpoints, network, 0, &transport)
-                                .await
+                        && let Ok(backend_mode) =
+                            resolve_effective_backend(&data_dir, cli.backend, None)
+                        && let Ok((mut client, _, meta)) = connect_verified_backend_with_fallback(
+                            &endpoints,
+                            network,
+                            0,
+                            &transport,
+                            backend_mode,
+                        )
+                        .await
                     {
                         let ts = client
                             .get_tree_state(u64::from(bday.saturating_sub(1)))
@@ -367,9 +401,16 @@ async fn dispatch(cli: Cli) -> Result<()> {
                             &[],
                             network,
                         )
-                        && let Ok((mut client, _, meta)) =
-                            connect_verified_lwd_with_fallback(&endpoints, network, 0, &transport)
-                                .await
+                        && let Ok(backend_mode) =
+                            resolve_effective_backend(&data_dir, cli.backend, None)
+                        && let Ok((mut client, _, meta)) = connect_verified_backend_with_fallback(
+                            &endpoints,
+                            network,
+                            0,
+                            &transport,
+                            backend_mode,
+                        )
+                        .await
                     {
                         let ts = client
                             .get_tree_state(u64::from(bday.saturating_sub(1)))
@@ -510,12 +551,15 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     &wallet_eps,
                     opened.entry.network,
                 )?;
-                let (st, meta) = sync_wallet_from_lwd_endpoints(
+                let backend_mode =
+                    resolve_effective_backend(&data_dir, cli.backend, opened.entry.backend)?;
+                let (st, meta) = sync_wallet_from_backend_endpoints(
                     &opened.entry.name,
                     opened.entry.network,
                     opened.secrets.birthday_height(),
                     &endpoints,
                     &transport,
+                    backend_mode,
                     &mut opened.db,
                 )
                 .await?;
@@ -680,11 +724,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 })?
                 .map(u32::from)
                 .unwrap_or(0);
-            let (mut client, _info, lwd_meta) = connect_verified_lwd_with_fallback(
+            let backend_mode =
+                resolve_effective_backend(&data_dir, cli.backend, opened.entry.backend)?;
+            let (mut client, _info, lwd_meta) = connect_verified_backend_with_fallback(
                 &endpoints,
                 opened.entry.network,
                 local_tip,
                 &transport,
+                backend_mode,
             )
             .await?;
             let tip = validate_wire_height(client.get_latest_block().await?.height)?;
@@ -822,19 +869,25 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     })?
                     .map(u32::from)
                     .unwrap_or(0);
-                let (mut client, _, lwd_meta) = connect_verified_lwd_with_fallback(
+                let backend_mode =
+                    resolve_effective_backend(&data_dir, cli.backend, opened.entry.backend)?;
+                let (mut client, _, lwd_meta) = connect_verified_backend_with_fallback(
                     &endpoints,
                     opened.entry.network,
                     local_tip,
                     &transport,
+                    backend_mode,
                 )
                 .await?;
                 let tip = validate_wire_height(client.get_latest_block().await?.height)?;
                 let min_target = bal
                     .synced_height
                     .unwrap_or_else(|| opened.secrets.birthday_height());
-                let expiry =
-                    sync::scanner::compute_bounded_expiry_height(u64::from(tip), min_target)?;
+                let expiry = compute_bounded_expiry_height_for_network(
+                    u64::from(tip),
+                    min_target,
+                    opened.entry.network,
+                )?;
                 let mnemonic = zeroize::Zeroizing::new(
                     opened
                         .secrets
@@ -1120,6 +1173,228 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     }
                 }
             },
+            ConfigCommand::Backend { command } => match command {
+                BackendConfigCommand::Show => {
+                    let global_cfg = GlobalConfig::load(&data_dir)?;
+                    let idx = WalletIndex::load(&data_dir)?;
+                    let wallet_scope = if let Some(ref wname) = cli.wallet {
+                        let entry = idx.resolve(Some(wname))?;
+                        Some(serde_json::json!({
+                            "wallet": entry.name,
+                            "backend": entry.backend,
+                            "effective": resolve_backend_mode(cli.backend, entry.backend, global_cfg.backend_mode()),
+                        }))
+                    } else {
+                        None
+                    };
+                    let payload = serde_json::json!({
+                        "global": global_cfg.backend_mode().unwrap_or(BackendMode::Auto),
+                        "global_explicit": global_cfg.backend_mode(),
+                        "wallet": wallet_scope,
+                    });
+                    let human = format!(
+                        "Global backend mode: {}\nWallet override: {}",
+                        payload["global"], payload["wallet"]
+                    );
+                    emit_output(json, &payload, &human);
+                }
+                BackendConfigCommand::Set { mode } => {
+                    if let Some(ref wname) = cli.wallet {
+                        WalletIndex::with_exclusive_lock(&data_dir, |idx| {
+                            idx.set_backend(wname, Some(mode))
+                        })?;
+                        let payload = serde_json::json!({
+                            "scope": "wallet",
+                            "wallet": wname,
+                            "backend": mode,
+                        });
+                        emit_output(
+                            json,
+                            &payload,
+                            &format!(
+                                "Updated backend mode for wallet '{wname}' to '{}'.",
+                                mode.as_str()
+                            ),
+                        );
+                    } else {
+                        GlobalConfig::with_exclusive_lock(&data_dir, |cfg| {
+                            cfg.set_backend(mode);
+                            Ok(())
+                        })?;
+                        let payload = serde_json::json!({
+                            "scope": "global",
+                            "backend": mode,
+                        });
+                        emit_output(
+                            json,
+                            &payload,
+                            &format!("Updated global backend mode to '{}'.", mode.as_str()),
+                        );
+                    }
+                }
+                BackendConfigCommand::Clear => {
+                    if let Some(ref wname) = cli.wallet {
+                        WalletIndex::with_exclusive_lock(&data_dir, |idx| {
+                            idx.set_backend(wname, None)
+                        })?;
+                        emit_output(
+                            json,
+                            &serde_json::json!({
+                                "scope": "wallet",
+                                "wallet": wname,
+                                "cleared": true,
+                            }),
+                            &format!("Cleared backend mode override for wallet '{wname}'."),
+                        );
+                    } else {
+                        GlobalConfig::with_exclusive_lock(&data_dir, |cfg| {
+                            cfg.clear_backend();
+                            Ok(())
+                        })?;
+                        emit_output(
+                            json,
+                            &serde_json::json!({
+                                "scope": "global",
+                                "cleared": true,
+                            }),
+                            "Cleared global backend mode (reverted to auto).",
+                        );
+                    }
+                }
+            },
+        },
+        Command::Backend { command } => match command {
+            BackendCommand::Probe {
+                network,
+                endpoint,
+                rpc_cookie_file,
+            } => {
+                let idx = WalletIndex::load(&data_dir)?;
+                let wallet_entry = match cli.wallet.as_deref() {
+                    Some(wname) => Some(idx.resolve(Some(wname))?.clone()),
+                    None => None,
+                };
+                let target_net = network
+                    .or_else(|| wallet_entry.as_ref().map(|w| w.network))
+                    .unwrap_or(WalletNetwork::Main);
+                let wallet_backend = wallet_entry.as_ref().and_then(|w| w.backend);
+                let backend_mode =
+                    resolve_effective_backend(&data_dir, cli.backend, wallet_backend)?;
+                let transport =
+                    NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir).await?;
+
+                if backend_mode == BackendMode::Zebra {
+                    let rpc_url = endpoint
+                        .or(cli.lwd)
+                        .or_else(|| target_net.default_zebra_rpc_url().map(str::to_string))
+                        .ok_or_else(|| {
+                            ZecliError::Usage(format!(
+                                "no default Zebra JSON-RPC URL for {}; pass --endpoint <url>",
+                                target_net.as_str()
+                            ))
+                        })?;
+                    let client = ZebraRpcClient::with_transport(
+                        &rpc_url,
+                        target_net,
+                        &transport,
+                        rpc_cookie_file.as_deref(),
+                    )?;
+                    let desc = client.probe_verified(target_net, 0).await?;
+                    let meta = JsonMeta {
+                        lwd_endpoint: Some(desc.endpoint.clone()),
+                        lwd_fallback_used: Some(false),
+                        transport: Some(transport.label().to_string()),
+                        backend_indexer: Some(desc.indexer.as_str().to_string()),
+                        backend_node: Some(desc.full_node.as_str().to_string()),
+                    };
+                    let human = format!(
+                        "Backend probe OK ({})\nIndexer: {} | Node: {} ({})\nChain: {} | Tip: {} | Branch: {} ({})\nDefault tx expiry delta: {} blocks | Compact sync: {}",
+                        desc.endpoint,
+                        desc.indexer.as_str(),
+                        desc.full_node.as_str(),
+                        desc.node_subversion,
+                        desc.chain_name,
+                        desc.block_height,
+                        desc.consensus_branch_id,
+                        desc.upgrade.active_upgrade,
+                        desc.upgrade.default_tx_expiry_delta,
+                        desc.capabilities.compact_block_sync
+                    );
+                    emit_output_with_meta(json, &desc, Some(meta), &human);
+                } else {
+                    let wallet_eps = wallet_entry
+                        .as_ref()
+                        .map(|w| w.configured_lwd_endpoints())
+                        .unwrap_or_default();
+                    let primary_override = endpoint.as_deref().or(cli.lwd.as_deref());
+                    let endpoints = resolve_endpoints_for_network(
+                        &data_dir,
+                        primary_override,
+                        &cli.lwd_fallbacks,
+                        &wallet_eps,
+                        target_net,
+                    )?;
+                    let (_client, _info, lwd_meta) = connect_verified_backend_with_fallback(
+                        &endpoints,
+                        target_net,
+                        0,
+                        &transport,
+                        backend_mode,
+                    )
+                    .await?;
+                    let desc = lwd_meta.descriptor.clone();
+                    let human = format!(
+                        "Backend probe OK ({})\nIndexer: {} ({}) | Node: {} ({})\nChain: {} | Tip: {} | Branch: {} ({})\nDefault tx expiry delta: {} blocks | Compact sync: {}",
+                        desc.endpoint,
+                        desc.indexer.as_str(),
+                        desc.vendor,
+                        desc.full_node.as_str(),
+                        desc.node_subversion,
+                        desc.chain_name,
+                        desc.block_height,
+                        desc.consensus_branch_id,
+                        desc.upgrade.active_upgrade,
+                        desc.upgrade.default_tx_expiry_delta,
+                        desc.capabilities.compact_block_sync
+                    );
+                    emit_output_with_meta(json, &desc, Some(meta_from_lwd(&lwd_meta)), &human);
+                }
+            }
+            BackendCommand::Upgrades { network, height } => {
+                let schedule = network_upgrade_schedule(network);
+                let at_height = height.map(|h| network_upgrade_info(network, h));
+                let payload = serde_json::json!({
+                    "network": network,
+                    "at_height": at_height,
+                    "schedule": schedule,
+                });
+                let mut lines = vec![format!(
+                    "Zcash network upgrades ({}) from librustzcash:",
+                    network.as_str()
+                )];
+                for entry in &schedule {
+                    let h_str = entry
+                        .activation_height
+                        .map(|h| h.to_string())
+                        .unwrap_or_else(|| "unscheduled".to_string());
+                    lines.push(format!(
+                        "  {:10} branch={}  activation={:<10} expiry_delta={} blocks",
+                        entry.name, entry.branch_id, h_str, entry.default_tx_expiry_delta
+                    ));
+                }
+                if let Some(ref info) = at_height {
+                    lines.push(format!(
+                        "At height {}: active={} ({}), expiry_delta={} blocks, next={:?} ({:?})",
+                        info.height,
+                        info.active_upgrade,
+                        info.active_branch_id,
+                        info.default_tx_expiry_delta,
+                        info.next_upgrade,
+                        info.next_upgrade_height
+                    ));
+                }
+                emit_output(json, &payload, &lines.join("\n"));
+            }
         },
         Command::Swap { command } => match command {
             SwapCommand::Tokens { chain, symbol, api } => {
@@ -1216,6 +1491,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                         cli.wallet.as_deref(),
                         cli.lwd.as_deref(),
                         &cli.lwd_fallbacks,
+                        cli.backend,
                         &transport,
                         &cred_store,
                         &cred_inputs,
@@ -1315,6 +1591,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     cli.wallet.as_deref(),
                     cli.lwd.as_deref(),
                     &cli.lwd_fallbacks,
+                    cli.backend,
                     &transport,
                     &cred_store,
                     &cred_inputs,
@@ -1385,6 +1662,7 @@ async fn run_swap_flow(
     wallet_name: Option<&str>,
     lwd_override: Option<&str>,
     lwd_fallbacks: &[String],
+    cli_backend: Option<BackendMode>,
     transport: &NetworkTransport,
     cred_store: &dyn secret::keychain::CredentialStore,
     cred_inputs: &CredentialInputs,
@@ -1424,9 +1702,15 @@ async fn run_swap_flow(
         .map_err(|e| ZecliError::Storage(format!("failed to read local chain height: {e}")))?
         .map(u32::from)
         .unwrap_or(0);
-    let (mut lwd, _, lwd_meta) =
-        connect_verified_lwd_with_fallback(&endpoints, opened.entry.network, local_tip, transport)
-            .await?;
+    let backend_mode = resolve_effective_backend(data_dir, cli_backend, opened.entry.backend)?;
+    let (mut lwd, _, lwd_meta) = connect_verified_backend_with_fallback(
+        &endpoints,
+        opened.entry.network,
+        local_tip,
+        transport,
+        backend_mode,
+    )
+    .await?;
     let tip = validate_wire_height(lwd.get_latest_block().await?.height)?;
 
     let input = OutboundSwapInput {

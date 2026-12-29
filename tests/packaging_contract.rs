@@ -19,6 +19,25 @@ fn release_workflow_covers_all_five_targets_checksums_provenance_and_crates_io()
             "release.yml missing required entry '{required}'"
         );
     }
+
+    // Issue #15 regression guard: Windows release build must not force `shell: bash`
+    // (which places MSYS2 Perl ahead of Strawberry Perl and breaks vendored openssl-src).
+    assert!(
+        workflow.contains("Strawberry\\perl\\bin"),
+        "release.yml should guard Strawberry Perl PATH on Windows"
+    );
+    let build_section = workflow
+        .split("- name: Build release binary")
+        .nth(1)
+        .expect("Build release binary step exists");
+    let build_step = build_section
+        .split("- name:")
+        .next()
+        .unwrap_or(build_section);
+    assert!(
+        !build_step.contains("shell: bash"),
+        "Build release binary step must not set `shell: bash` (breaks Windows openssl-src Perl)"
+    );
 }
 
 #[test]
@@ -81,4 +100,33 @@ fn readme_documents_backup_exclusion_guidance_for_macos_windows_and_linux() {
     assert!(readme.contains("OneDrive"));
     assert!(readme.contains("restic"));
     assert!(readme.contains("Borg"));
+}
+
+#[test]
+fn agents_md_and_readme_document_build_prerequisites_bootstrapping_and_zaino_zebra() {
+    let agents = std::fs::read_to_string("AGENTS.md").expect("AGENTS.md exists");
+    for token in [
+        "libdbus-1-dev",
+        "Strawberry Perl",
+        "cargo fmt --all -- --check",
+        "cargo clippy --all-targets -- -D warnings",
+        "cargo test --all-targets",
+        "--features embedded-tor",
+        "src/sync/",
+    ] {
+        assert!(agents.contains(token), "AGENTS.md missing '{token}'");
+    }
+
+    let readme = std::fs::read_to_string("README.md").expect("README.md exists");
+    for token in [
+        "libdbus-1-dev",
+        "Strawberry Perl",
+        "cargo build --release --locked",
+        "First-Run Bootstrap",
+        "Zaino",
+        "Zebra",
+        "backend probe",
+    ] {
+        assert!(readme.contains(token), "README.md missing '{token}'");
+    }
 }

@@ -10,14 +10,25 @@ Cross-platform headless Zcash utility CLI for humans, scripts, and AI agents on 
 
 ## Overview
 
-- **Standalone Zcash core:** Create, import (seed or watch-only UFVK), sync, inspect, shield, and send Orchard shielded ZEC across multiple isolated named wallets on macOS, Windows, and Linux with zero background daemon.
+- **Standalone Zcash core:** Create, import (seed or watch-only UFVK), sync, inspect, shield, and send Orchard/Ironwood shielded ZEC across multiple isolated named wallets on macOS, Windows, and Linux with zero background daemon.
+- **Next-generation Zcash backends (Zebra and Zaino):** Auto-classifies compact-block gRPC servers (`Zaino` or `lightwalletd`) and backing full nodes (`Zebra` or `zcashd`), enforces explicit `--backend zaino` mode when migrating off legacy `zcashd`, includes a direct Zebra JSON-RPC adapter (`--backend zebra`) for verified probing, tree states, tx verification, and broadcast, and tracks Zcash network upgrades (NU6.3/Ironwood, NU7/ZIP-218 120-block expiry, NU8) directly from `librustzcash`.
 - **Automation and agent parity:** Every command provides clean human output by default, strict single-document `--json` output on `stdout`, non-interactive flags, and predictable exit codes (`0` ok, `2` usage, `3` auth, `4` policy block, `5` network/quote failure, `6` lock contention).
-- **Security and privacy baseline:** Encrypted-at-rest SQLCipher wallet databases (protecting UFVKs, memos, addresses, and history), in-process AEAD vaults (`XChaCha20-Poly1305`), OS credential store plus headless password-file/stdin/env authentication, advisory file locking, owner-only permissions (`0700`/`0600` on Unix and protected owner-only NTFS DACLs on Windows), TLS-only `lightwalletd` on mainnet/testnet, explicit ordered fallback `lightwalletd` endpoints, optional `--proxy socks5h://...` routing, and an optional embedded Arti Tor transport (`--features embedded-tor`).
+- **Security and privacy baseline:** Encrypted-at-rest SQLCipher wallet databases (protecting UFVKs, memos, addresses, and history), in-process AEAD vaults (`XChaCha20-Poly1305`), OS credential store plus headless password-file/stdin/env authentication, advisory file locking, owner-only permissions (`0700`/`0600` on Unix and protected owner-only NTFS DACLs on Windows), TLS-only `lightwalletd`/Zaino on mainnet/testnet, explicit ordered fallback endpoints, optional `--proxy socks5h://...` routing, and an optional embedded Arti Tor transport (`--features embedded-tor`).
 - **Decoupled bidirectional Near Intents swaps:** Quote, dry-run, execute, and track both outbound (`swap send`) and inbound (`swap receive`) shielded ZEC swaps with external chains (Base, Ethereum, Solana, Bitcoin) while keeping core Zcash wallet operations independent.
 
-## Installation
+## Installation and Bootstrapping
 
-### From crates.io
+### Prerequisites (For Cargo Install or Source Builds)
+
+- **Rust `>= 1.91`** (Cargo edition 2024). Check with `rustc --version`, or update via `rustup update stable`.
+- **macOS:** Xcode Command Line Tools (`xcode-select --install`).
+- **Linux (Ubuntu / Debian):** D-Bus development headers for `keyring`:
+  ```bash
+  sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+  ```
+- **Windows:** Visual Studio C++ Build Tools (MSVC) and **Strawberry Perl** (`C:\Strawberry\perl\bin` ahead of MSYS2 Perl on `PATH`) for vendored OpenSSL/SQLCipher. Build from PowerShell (`pwsh`).
+
+### Option 1: Install from crates.io
 
 ```bash
 cargo install zecli --locked
@@ -26,7 +37,26 @@ cargo install zecli --locked
 cargo install zecli --locked --features embedded-tor
 ```
 
-### Prebuilt Release Binaries
+### Option 2: Build and Install from Source
+
+```bash
+git clone https://github.com/rickmanelius/zecli.git
+cd zecli
+
+# Build release binary (first clean build compiles vendored OpenSSL/SQLCipher and takes ~2 min)
+cargo build --release --locked
+
+# Or install directly into ~/.cargo/bin
+cargo install --path . --locked
+
+# Optional: include embedded Arti Tor transport (--tor)
+cargo install --path . --locked --features embedded-tor
+
+# Verify your local build with the full test suite
+cargo test --all-targets
+```
+
+### Option 3: Prebuilt Release Binaries
 
 Tagged releases publish prebuilt archives for macOS (`arm64`, `x86_64`), Linux (`x86_64`, `arm64`), and Windows (`x86_64`) along with `SHA256SUMS.txt` and GitHub SLSA build provenance attestations.
 
@@ -34,16 +64,66 @@ Verify an archive before running it:
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-gh attestation verify zecli-v0.2.0-aarch64-apple-darwin.tar.gz --repo rickmanelius/zecli
+gh attestation verify zecli-v0.3.0-aarch64-apple-darwin.tar.gz --repo rickmanelius/zecli
 ```
 
-### Package Managers
+### Package Manager Templates
 
-- **Homebrew (macOS and Linux):** Formula template lives at `packaging/homebrew/zecli.rb`.
-- **Scoop (Windows):** Manifest template lives at `packaging/scoop/zecli.json`.
-- **Winget (Windows):** Manifests live under `packaging/winget/`.
+Release manifest templates live in this repository under `packaging/` and are updated per release with `packaging/update-manifests.sh <version> <SHA256SUMS.txt>`:
+
+- **Homebrew (macOS and Linux):** `packaging/homebrew/zecli.rb`
+- **Scoop (Windows):** `packaging/scoop/zecli.json`
+- **Winget (Windows):** `packaging/winget/`
+
+### First-Run Bootstrap Walkthrough (Start on Testnet)
+
+1. **Choose credential storage:**
+   - Desktop interactive use: `--auth-mode keychain` (stores wrapping key in macOS Keychain, Windows Credential Manager, or Linux Secret Service).
+   - Headless servers, CI, cron, or AI agents: `--auth-mode vault` with a `0600` passphrase file (or `--password-stdin` / `ZECLI_PASSWORD`).
+2. **Create a headless passphrase file and an isolated testnet workspace:**
+
+```bash
+mkdir -p ~/.config/zecli && chmod 700 ~/.config/zecli
+umask 077 && printf '%s\n' 'replace-with-strong-passphrase' > ~/.config/zecli/test.pass
+
+# Optional: isolate state in a custom directory
+export ZECLI_DATA_DIR="$HOME/.local/share/zecli-test"
+
+# Create a testnet wallet and check its shielded address
+zecli wallet create sandbox --network test --auth-mode vault --password-file ~/.config/zecli/test.pass --json
+zecli address --wallet sandbox --json
+
+# Set soft spending guardrails before moving any funds
+zecli policy set --wallet sandbox --max-tx-zec 0.25 --max-24h-zec 0.50 --password-file ~/.config/zecli/test.pass --json
+
+# Sync and inspect balance
+zecli sync --wallet sandbox --password-file ~/.config/zecli/test.pass --json
+zecli balance --wallet sandbox --password-file ~/.config/zecli/test.pass --json
+
+# Always preview sends with --dry-run --json before broadcasting
+zecli send u1TEST_RECIPIENT 0.01 --wallet sandbox --dry-run --password-file ~/.config/zecli/test.pass --json
+```
 
 ## Quick Examples
+
+### Zebra and Zaino Backend Adapters
+
+```bash
+# Inspect librustzcash network upgrade schedule (NU6.3/Ironwood, NU7/ZIP-218, NU8) offline
+zecli backend upgrades --network main --height 3543405 --json
+
+# Probe a Zaino indexer backed by Zebra and require Zaino identity
+zecli --backend zaino backend probe --network main --endpoint https://zaino.example:443 --json
+
+# Enforce Zaino globally (or per-wallet with --wallet <name>)
+zecli config backend set zaino
+zecli config lwd set --network main https://zaino-primary.example:443 https://zaino-backup.example:443
+
+# Probe a local self-hosted Zebra JSON-RPC node directly (loopback http:// or remote https://)
+zecli --backend zebra backend probe --network main --endpoint http://127.0.0.1:8232 --json
+```
+
+The JSON `meta` object reports `backend_indexer` (`zaino`, `lightwalletd`, `zebra-rpc`, `unknown-grpc`) and `backend_node` (`zebra`, `zcashd`, `unknown`) alongside `lwd_endpoint`, `lwd_fallback_used`, and `transport`.
 
 ### Nightly Base USDC Top-Up (Outbound Swap)
 
@@ -84,7 +164,7 @@ zecli balance --wallet auditor --json
 
 Value-moving commands (`send`, `shield`, `swap send`) and `wallet recovery` fail closed with exit code `2` on watch-only wallets.
 
-### Ordered `lightwalletd` Fallback Endpoints
+### Ordered `lightwalletd` / Zaino Fallback Endpoints
 
 ```bash
 # Configure an explicit ordered list globally for mainnet or per-wallet via --wallet
@@ -103,7 +183,7 @@ Every primary and fallback server must pass full identity checks (`chain_name`, 
 # Route via an external Tor daemon (default binary)
 zecli --proxy socks5h://127.0.0.1:9050 sync --wallet petty-cash
 
-# Route both lightwalletd gRPC and Near Intents HTTP through one embedded Arti Tor circuit manager
+# Route lightwalletd/Zaino gRPC, Zebra JSON-RPC, and Near Intents HTTP through one embedded Arti Tor circuit manager
 cargo build --release --features embedded-tor
 zecli --tor sync --wallet petty-cash --json
 ```
