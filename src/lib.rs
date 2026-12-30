@@ -15,8 +15,8 @@ pub mod sync;
 pub mod wallet;
 
 use crate::cli::{
-    BackendCommand, BackendConfigCommand, Cli, Command, ConfigCommand, LwdConfigCommand,
-    PolicyCommand, SwapCommand, WalletCommand,
+    BackendCommand, BackendConfigCommand, Cli, Command, ConfigCommand, EnvelopeCommand,
+    LwdConfigCommand, PcztCommand, PolicyCommand, SwapCommand, WalletCommand,
 };
 use crate::config::{
     GlobalConfig, WalletNetwork, resolve_backend_mode, resolve_data_dir, resolve_lwd_endpoints,
@@ -27,6 +27,7 @@ use crate::output::{
     JsonMeta, format_zatoshis, parse_zec_to_zatoshis, render_json_error, render_json_success,
     render_json_success_with_meta,
 };
+use crate::policy::ledger::record_spend;
 use crate::policy::rules::{WalletPolicy, clear_policy, load_policy, save_policy};
 use crate::secret::headless::CredentialInputs;
 use crate::secret::keychain::OsKeyringStore;
@@ -36,6 +37,13 @@ use crate::send::broadcast::{
 };
 use crate::send::builder::{
     SendAmount, SendPlanInput, ZIP317_MIN_FEE_ZATOSHIS, build_send_preview,
+    validate_recipient_and_memo,
+};
+use crate::send::pczt::{
+    LocalVaultPcztSigner, PcztBroadcastResult, PcztCreateResult, PcztSignResult, PcztSigner,
+    combine_pczts, create_orchard_pczt, enforce_signer_policy, extract_and_store_pczt_transaction,
+    extract_pczt_transaction, inspect_pczt, prove_pczt, read_pczt_file, redact_for_external_signer,
+    write_pczt_file,
 };
 use crate::storage::db::open_encrypted_connection;
 use crate::storage::index::WalletIndex;
@@ -55,6 +63,11 @@ use crate::sync::{read_wallet_balance, read_wallet_status, sync_wallet_from_back
 use crate::wallet::address::{
     WalletAddressOutput, derive_ephemeral_transparent_address, derive_new_shielded_address,
     get_default_shielded_address, get_transparent_address, parse_address,
+};
+use crate::wallet::envelope::{
+    EnvelopeCreateResult, EnvelopeSweepResult, create_scoped_envelope_wallet,
+    has_sweepable_balance, list_envelopes, plan_envelope_sweep, resolve_child_credential_inputs,
+    retire_envelope_wallet,
 };
 use crate::wallet::history::{get_transaction, list_transactions};
 use crate::wallet::lifecycle::{
@@ -1394,6 +1407,956 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     ));
                 }
                 emit_output(json, &payload, &lines.join("\n"));
+            }
+        },
+        Command::Envelope { command } => match command {
+            EnvelopeCommand::Create {
+                name,
+                parent,
+                auth_mode,
+                birthday,
+                label,
+                fund_zec,
+                max_tx_zec,
+                max_24h_zec,
+                allow_destinations,
+                child_password_file,
+                dry_run,
+            } => {
+                let idx = WalletIndex::load(&data_dir)?;
+                let parent_entry = idx
+                    .resolve(parent.as_deref().or(cli.wallet.as_deref()))?
+                    .clone();
+                if parent_entry.watch_only {
+                    return Err(ZecliError::Usage(format!(
+                        "parent wallet '{}' is watch-only and cannot sponsor petty-cash envelopes",
+                        parent_entry.name
+                    )));
+                }
+                config::validate_wallet_name(&name)?;
+                if idx.find(&name).is_some() {
+                    return Err(ZecliError::Usage(format!("wallet '{name}' already exists")));
+                }
+
+                let policy = WalletPolicy {
+                    max_tx_zatoshis: max_tx_zec
+                        .as_deref()
+                        .map(parse_zec_to_zatoshis)
+                        .transpose()?,
+                    max_24h_zatoshis: max_24h_zec
+                        .as_deref()
+                        .map(parse_zec_to_zatoshis)
+                        .transpose()?,
+                    allow_destinations,
+                    updated_at: None,
+                };
+                let fund_zat = fund_zec.as_deref().map(parse_zec_to_zatoshis).transpose()?;
+
+                if dry_run {
+                    let funding_preview = if let Some(amt_zat) = fund_zat {
+                        let parent_opened = open_wallet(
+                            &data_dir,
+                            Some(&parent_entry.name),
+                            LockKind::Shared,
+                            &cred_store,
+                            &cred_inputs,
+                        )?;
+                        let bal = read_wallet_balance(
+                            &parent_opened.entry.name,
+                            parent_opened.entry.network,
+                            &parent_opened.db,
+                        )?;
+                        let placeholder_addr = get_default_shielded_address(&parent_opened.db)?;
+                        let conn = open_encrypted_connection(
+                            &parent_opened.paths.db_path,
+                            parent_opened.secrets.db_key(),
+                        )?;
+                        let min_target = bal
+                            .synced_height
+                            .unwrap_or_else(|| parent_opened.secrets.birthday_height());
+                        let local_tip = parent_opened
+                            .db
+                            .chain_height()
+                            .map_err(|e| {
+                                ZecliError::Storage(format!(
+                                    "failed to read local chain height: {e}"
+                                ))
+                            })?
+                            .map(u32::from)
+                            .unwrap_or(min_target);
+                        let plan_in = SendPlanInput {
+                            wallet_name: parent_opened.entry.name.clone(),
+                            network: parent_opened.entry.network,
+                            recipient: placeholder_addr,
+                            amount: SendAmount::Exact(amt_zat),
+                            memo: label.clone(),
+                            dry_run: true,
+                            policy_destination_override: Some(format!("envelope:{name}")),
+                        };
+                        Some(build_send_preview(
+                            &conn,
+                            &plan_in,
+                            bal.spendable_zat,
+                            u64::from(local_tip),
+                            min_target,
+                            ZIP317_MIN_FEE_ZATOSHIS,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let res = EnvelopeCreateResult {
+                        child_wallet: name.clone(),
+                        parent_wallet: parent_entry.name.clone(),
+                        network: parent_entry.network,
+                        auth_mode,
+                        label,
+                        dry_run: true,
+                        policy,
+                        created: None,
+                        funding_preview,
+                        funding_tx: None,
+                    };
+                    let human = format!(
+                        "Dry-run envelope preview: '{}' under parent '{}' ({})",
+                        res.child_wallet,
+                        res.parent_wallet,
+                        res.network.as_str()
+                    );
+                    emit_output(json, &res, &human);
+                } else {
+                    let (resolved_birthday, treestate, mut lwd_meta) = match birthday {
+                        Some(h) => (Some(h), None, None),
+                        None if parent_entry.network != WalletNetwork::Regtest => {
+                            let transport = NetworkTransport::from_cli(
+                                cli.proxy.as_deref(),
+                                cli.tor,
+                                &data_dir,
+                            )
+                            .await?;
+                            let parent_eps = parent_entry.configured_lwd_endpoints();
+                            let endpoints = resolve_endpoints_for_network(
+                                &data_dir,
+                                cli.lwd.as_deref(),
+                                &cli.lwd_fallbacks,
+                                &parent_eps,
+                                parent_entry.network,
+                            )?;
+                            let backend_mode = resolve_effective_backend(
+                                &data_dir,
+                                cli.backend,
+                                parent_entry.backend,
+                            )?;
+                            let (mut client, _, meta) = connect_verified_backend_with_fallback(
+                                &endpoints,
+                                parent_entry.network,
+                                0,
+                                &transport,
+                                backend_mode,
+                            )
+                            .await?;
+                            let tip =
+                                validate_wire_height(client.get_latest_block().await?.height)?;
+                            let bday = tip.saturating_sub(10).max(1);
+                            let ts = client
+                                .get_tree_state(u64::from(bday.saturating_sub(1)))
+                                .await?;
+                            (Some(bday), Some(ts), Some(meta_from_lwd(&meta)))
+                        }
+                        None => (None, None, None),
+                    };
+
+                    let child_creds =
+                        resolve_child_credential_inputs(child_password_file, &cred_inputs);
+                    let (summary, applied_policy) = create_scoped_envelope_wallet(
+                        &data_dir,
+                        &parent_entry.name,
+                        &name,
+                        auth_mode,
+                        resolved_birthday,
+                        treestate,
+                        label.clone(),
+                        &policy,
+                        &cred_store,
+                        &child_creds,
+                    )?;
+
+                    let funding_tx = if let Some(amt_zat) = fund_zat {
+                        let mut parent_opened = open_wallet(
+                            &data_dir,
+                            Some(&parent_entry.name),
+                            LockKind::Exclusive,
+                            &cred_store,
+                            &cred_inputs,
+                        )?;
+                        let bal = read_wallet_balance(
+                            &parent_opened.entry.name,
+                            parent_opened.entry.network,
+                            &parent_opened.db,
+                        )?;
+                        let transport =
+                            NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir)
+                                .await?;
+                        let parent_eps = parent_opened.entry.configured_lwd_endpoints();
+                        let endpoints = resolve_endpoints_for_network(
+                            &data_dir,
+                            cli.lwd.as_deref(),
+                            &cli.lwd_fallbacks,
+                            &parent_eps,
+                            parent_opened.entry.network,
+                        )?;
+                        let local_tip = parent_opened
+                            .db
+                            .chain_height()
+                            .map_err(|e| {
+                                ZecliError::Storage(format!(
+                                    "failed to read local chain height: {e}"
+                                ))
+                            })?
+                            .map(u32::from)
+                            .unwrap_or(0);
+                        let backend_mode = resolve_effective_backend(
+                            &data_dir,
+                            cli.backend,
+                            parent_opened.entry.backend,
+                        )?;
+                        let (mut client, _, meta) = connect_verified_backend_with_fallback(
+                            &endpoints,
+                            parent_opened.entry.network,
+                            local_tip,
+                            &transport,
+                            backend_mode,
+                        )
+                        .await?;
+                        lwd_meta = Some(meta_from_lwd(&meta));
+                        let tip = validate_wire_height(client.get_latest_block().await?.height)?;
+                        let conn = open_encrypted_connection(
+                            &parent_opened.paths.db_path,
+                            parent_opened.secrets.db_key(),
+                        )?;
+                        let min_target = bal
+                            .synced_height
+                            .unwrap_or_else(|| parent_opened.secrets.birthday_height());
+                        let plan_in = SendPlanInput {
+                            wallet_name: parent_opened.entry.name.clone(),
+                            network: parent_opened.entry.network,
+                            recipient: summary.default_address.clone(),
+                            amount: SendAmount::Exact(amt_zat),
+                            memo: None,
+                            dry_run: false,
+                            policy_destination_override: None,
+                        };
+                        let preview = build_send_preview(
+                            &conn,
+                            &plan_in,
+                            bal.spendable_zat,
+                            u64::from(tip),
+                            min_target,
+                            ZIP317_MIN_FEE_ZATOSHIS,
+                        )?;
+                        let mnemonic = parent_opened
+                            .secrets
+                            .spending_mnemonic(&parent_opened.entry.name)?;
+                        let (txid, raw_tx) = build_and_sign_orchard_transaction(
+                            &mut parent_opened.db,
+                            mnemonic,
+                            &summary.default_address,
+                            preview.amount_zat,
+                            None,
+                            preview.expiry_height,
+                            preview.fee_zat,
+                        )?;
+                        Some(
+                            broadcast_and_record_spend(
+                                &mut client,
+                                &conn,
+                                &preview,
+                                txid,
+                                raw_tx,
+                                &summary.default_address,
+                                "envelope-fund",
+                            )
+                            .await?,
+                        )
+                    } else {
+                        None
+                    };
+
+                    let res = EnvelopeCreateResult {
+                        child_wallet: summary.name.clone(),
+                        parent_wallet: parent_entry.name.clone(),
+                        network: summary.network,
+                        auth_mode: summary.auth_mode,
+                        label,
+                        dry_run: false,
+                        policy: applied_policy,
+                        created: Some(summary.clone()),
+                        funding_preview: None,
+                        funding_tx,
+                    };
+                    let human = format!(
+                        "Created petty-cash envelope '{}' under parent '{}' ({})\nShielded address: {}",
+                        res.child_wallet,
+                        res.parent_wallet,
+                        res.network.as_str(),
+                        summary.default_address
+                    );
+                    emit_output_with_meta(json, &res, lwd_meta, &human);
+                }
+            }
+            EnvelopeCommand::List { parent } => {
+                let envs = list_envelopes(&data_dir, parent.as_deref())?;
+                let human = if envs.is_empty() {
+                    "No child petty-cash envelopes registered.".to_string()
+                } else {
+                    envs.iter()
+                        .map(|e| {
+                            let lbl = e
+                                .label
+                                .as_deref()
+                                .map(|l| format!(" \"{l}\""))
+                                .unwrap_or_default();
+                            format!(
+                                "{} -> parent: {} ({}, {}){lbl}",
+                                e.name,
+                                e.parent_wallet,
+                                e.network.as_str(),
+                                e.auth_mode.as_str()
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                emit_output(json, &envs, &human);
+            }
+            EnvelopeCommand::Sweep {
+                name,
+                child_password_file,
+                dry_run,
+            } => {
+                let idx = WalletIndex::load(&data_dir)?;
+                let child_entry = idx.resolve(Some(&name))?.clone();
+                let parent_name = child_entry.parent_wallet.clone().ok_or_else(|| {
+                    ZecliError::Usage(format!(
+                        "wallet '{name}' is not a child petty-cash envelope (no parent wallet recorded)"
+                    ))
+                })?;
+                let child_creds =
+                    resolve_child_credential_inputs(child_password_file, &cred_inputs);
+
+                let parent_opened = open_wallet(
+                    &data_dir,
+                    Some(&parent_name),
+                    LockKind::Shared,
+                    &cred_store,
+                    &cred_inputs,
+                )?;
+                let parent_addr = get_default_shielded_address(&parent_opened.db)?;
+                drop(parent_opened);
+
+                let mut child_opened = open_wallet(
+                    &data_dir,
+                    Some(&name),
+                    LockKind::Exclusive,
+                    &cred_store,
+                    &child_creds,
+                )?;
+                child_opened.ensure_spending_capable("sweep child envelope")?;
+                let bal = read_wallet_balance(
+                    &child_opened.entry.name,
+                    child_opened.entry.network,
+                    &child_opened.db,
+                )?;
+                let min_target = bal
+                    .synced_height
+                    .unwrap_or_else(|| child_opened.secrets.birthday_height());
+
+                if dry_run {
+                    let local_tip = child_opened
+                        .db
+                        .chain_height()
+                        .map_err(|e| {
+                            ZecliError::Storage(format!("failed to read local chain height: {e}"))
+                        })?
+                        .map(u32::from)
+                        .unwrap_or(min_target);
+                    let preview = plan_envelope_sweep(
+                        &name,
+                        &parent_name,
+                        &parent_addr,
+                        child_opened.entry.network,
+                        bal.spendable_zat,
+                        u64::from(local_tip),
+                        min_target,
+                        ZIP317_MIN_FEE_ZATOSHIS,
+                    )?;
+                    let human = format!(
+                        "Dry-run sweep preview: '{}' -> '{}'\nAmount: {} {} (fee: {} {})\nParent address: {}\nExpiry height: {}",
+                        preview.child_wallet,
+                        preview.parent_wallet,
+                        preview.sweep_amount_zec,
+                        preview.network.unit_symbol(),
+                        preview.fee_zec,
+                        preview.network.unit_symbol(),
+                        preview.parent_address,
+                        preview.expiry_height
+                    );
+                    emit_output(json, &preview, &human);
+                } else {
+                    let transport =
+                        NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir)
+                            .await?;
+                    let wallet_eps = child_opened.entry.configured_lwd_endpoints();
+                    let endpoints = resolve_endpoints_for_network(
+                        &data_dir,
+                        cli.lwd.as_deref(),
+                        &cli.lwd_fallbacks,
+                        &wallet_eps,
+                        child_opened.entry.network,
+                    )?;
+                    let local_tip = child_opened
+                        .db
+                        .chain_height()
+                        .map_err(|e| {
+                            ZecliError::Storage(format!("failed to read local chain height: {e}"))
+                        })?
+                        .map(u32::from)
+                        .unwrap_or(0);
+                    let backend_mode = resolve_effective_backend(
+                        &data_dir,
+                        cli.backend,
+                        child_opened.entry.backend,
+                    )?;
+                    let (mut client, _, lwd_meta) = connect_verified_backend_with_fallback(
+                        &endpoints,
+                        child_opened.entry.network,
+                        local_tip,
+                        &transport,
+                        backend_mode,
+                    )
+                    .await?;
+                    let tip = validate_wire_height(client.get_latest_block().await?.height)?;
+                    let preview = plan_envelope_sweep(
+                        &name,
+                        &parent_name,
+                        &parent_addr,
+                        child_opened.entry.network,
+                        bal.spendable_zat,
+                        u64::from(tip),
+                        min_target,
+                        ZIP317_MIN_FEE_ZATOSHIS,
+                    )?;
+                    let mnemonic = child_opened
+                        .secrets
+                        .spending_mnemonic(&child_opened.entry.name)?;
+                    let (txid, raw_tx) = build_and_sign_orchard_transaction(
+                        &mut child_opened.db,
+                        mnemonic,
+                        &parent_addr,
+                        preview.sweep_amount_zat,
+                        None,
+                        preview.expiry_height,
+                        preview.fee_zat,
+                    )?;
+                    broadcast_raw_tx(&mut client, raw_tx).await?;
+                    let conn = open_encrypted_connection(
+                        &child_opened.paths.db_path,
+                        child_opened.secrets.db_key(),
+                    )?;
+                    record_spend(
+                        &conn,
+                        &txid,
+                        preview.sweep_amount_zat,
+                        &parent_addr,
+                        "envelope-sweep",
+                        chrono::Utc::now().timestamp(),
+                    )?;
+                    let res = EnvelopeSweepResult {
+                        child_wallet: name,
+                        parent_wallet: parent_name,
+                        parent_address: parent_addr,
+                        network: child_opened.entry.network,
+                        txid: txid.clone(),
+                        amount_zat: preview.sweep_amount_zat,
+                        amount_zec: preview.sweep_amount_zec,
+                        fee_zat: preview.fee_zat,
+                        fee_zec: preview.fee_zec,
+                        expiry_height: preview.expiry_height,
+                    };
+                    let human = format!(
+                        "Swept '{}' -> '{}' ({} {})\nTxid: {}",
+                        res.child_wallet,
+                        res.parent_wallet,
+                        res.amount_zec,
+                        res.network.unit_symbol(),
+                        res.txid
+                    );
+                    emit_output_with_meta(json, &res, Some(meta_from_lwd(&lwd_meta)), &human);
+                }
+            }
+            EnvelopeCommand::Retire {
+                name,
+                yes,
+                sweep,
+                force_nonempty,
+                child_password_file,
+            } => {
+                if !yes {
+                    return Err(ZecliError::Usage(
+                        "retiring a child envelope is destructive; pass `--yes` to confirm".into(),
+                    ));
+                }
+                let child_creds =
+                    resolve_child_credential_inputs(child_password_file, &cred_inputs);
+                let mut sweep_txid = None;
+                let mut lwd_meta = None;
+
+                if sweep {
+                    let idx = WalletIndex::load(&data_dir)?;
+                    let child_entry = idx.resolve(Some(&name))?.clone();
+                    let parent_name = child_entry.parent_wallet.clone().ok_or_else(|| {
+                        ZecliError::Usage(format!(
+                            "wallet '{name}' is not a child petty-cash envelope; use `zecli wallet delete` for root wallets"
+                        ))
+                    })?;
+                    let mut child_opened = open_wallet(
+                        &data_dir,
+                        Some(&name),
+                        LockKind::Exclusive,
+                        &cred_store,
+                        &child_creds,
+                    )?;
+                    child_opened.ensure_spending_capable("sweep child envelope before retire")?;
+                    let bal = read_wallet_balance(
+                        &child_opened.entry.name,
+                        child_opened.entry.network,
+                        &child_opened.db,
+                    )?;
+                    if !force_nonempty && (bal.pending_zat > 0 || bal.transparent_zat > 0) {
+                        return Err(ZecliError::Usage(format!(
+                            "child envelope '{name}' has non-zero pending ({}) or transparent ({}) balance that cannot be swept immediately; wait for confirmation or pass `--force-nonempty`",
+                            bal.pending, bal.transparent
+                        )));
+                    }
+                    if has_sweepable_balance(bal.spendable_zat) {
+                        let parent_opened = open_wallet(
+                            &data_dir,
+                            Some(&parent_name),
+                            LockKind::Shared,
+                            &cred_store,
+                            &cred_inputs,
+                        )?;
+                        let parent_addr = get_default_shielded_address(&parent_opened.db)?;
+                        drop(parent_opened);
+
+                        let transport =
+                            NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir)
+                                .await?;
+                        let wallet_eps = child_opened.entry.configured_lwd_endpoints();
+                        let endpoints = resolve_endpoints_for_network(
+                            &data_dir,
+                            cli.lwd.as_deref(),
+                            &cli.lwd_fallbacks,
+                            &wallet_eps,
+                            child_opened.entry.network,
+                        )?;
+                        let local_tip = child_opened
+                            .db
+                            .chain_height()
+                            .map_err(|e| {
+                                ZecliError::Storage(format!(
+                                    "failed to read local chain height: {e}"
+                                ))
+                            })?
+                            .map(u32::from)
+                            .unwrap_or(0);
+                        let backend_mode = resolve_effective_backend(
+                            &data_dir,
+                            cli.backend,
+                            child_opened.entry.backend,
+                        )?;
+                        let (mut client, _, meta) = connect_verified_backend_with_fallback(
+                            &endpoints,
+                            child_opened.entry.network,
+                            local_tip,
+                            &transport,
+                            backend_mode,
+                        )
+                        .await?;
+                        lwd_meta = Some(meta_from_lwd(&meta));
+                        let tip = validate_wire_height(client.get_latest_block().await?.height)?;
+                        let min_target = bal
+                            .synced_height
+                            .unwrap_or_else(|| child_opened.secrets.birthday_height());
+                        let preview = plan_envelope_sweep(
+                            &name,
+                            &parent_name,
+                            &parent_addr,
+                            child_opened.entry.network,
+                            bal.spendable_zat,
+                            u64::from(tip),
+                            min_target,
+                            ZIP317_MIN_FEE_ZATOSHIS,
+                        )?;
+                        let mnemonic = child_opened
+                            .secrets
+                            .spending_mnemonic(&child_opened.entry.name)?;
+                        let (txid, raw_tx) = build_and_sign_orchard_transaction(
+                            &mut child_opened.db,
+                            mnemonic,
+                            &parent_addr,
+                            preview.sweep_amount_zat,
+                            None,
+                            preview.expiry_height,
+                            preview.fee_zat,
+                        )?;
+                        broadcast_raw_tx(&mut client, raw_tx).await?;
+                        sweep_txid = Some(txid);
+                    }
+                    drop(child_opened);
+                }
+
+                let res = retire_envelope_wallet(
+                    &data_dir,
+                    &name,
+                    yes,
+                    force_nonempty,
+                    sweep_txid,
+                    &cred_store,
+                    &child_creds,
+                )?;
+                let human = format!(
+                    "Retired child envelope '{}' (parent: {}, swept: {})",
+                    res.child_wallet, res.parent_wallet, res.swept
+                );
+                emit_output_with_meta(json, &res, lwd_meta, &human);
+            }
+        },
+        Command::Pczt { command } => match command {
+            PcztCommand::Create {
+                to,
+                amount,
+                out,
+                memo,
+                expiry_height,
+                signer_out,
+                signer_view,
+            } => {
+                // Phase 1 works on BOTH watch-only UFVK wallets and full wallets (zero spending keys).
+                let mut opened = open_wallet(
+                    &data_dir,
+                    cli.wallet.as_deref(),
+                    LockKind::Exclusive,
+                    &cred_store,
+                    &cred_inputs,
+                )?;
+                let amount_zat = parse_zec_to_zatoshis(&amount)?;
+                validate_recipient_and_memo(&to, opened.entry.network, memo.as_deref())?;
+
+                let (resolved_expiry, lwd_meta) = if let Some(exp) = expiry_height {
+                    (exp, None)
+                } else {
+                    let transport =
+                        NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir)
+                            .await?;
+                    let wallet_eps = opened.entry.configured_lwd_endpoints();
+                    let endpoints = resolve_endpoints_for_network(
+                        &data_dir,
+                        cli.lwd.as_deref(),
+                        &cli.lwd_fallbacks,
+                        &wallet_eps,
+                        opened.entry.network,
+                    )?;
+                    let local_tip = opened
+                        .db
+                        .chain_height()
+                        .map_err(|e| {
+                            ZecliError::Storage(format!("failed to read local chain height: {e}"))
+                        })?
+                        .map(u32::from)
+                        .unwrap_or(0);
+                    let backend_mode =
+                        resolve_effective_backend(&data_dir, cli.backend, opened.entry.backend)?;
+                    let (mut client, _, meta) = connect_verified_backend_with_fallback(
+                        &endpoints,
+                        opened.entry.network,
+                        local_tip,
+                        &transport,
+                        backend_mode,
+                    )
+                    .await?;
+                    let tip = validate_wire_height(client.get_latest_block().await?.height)?;
+                    let bal =
+                        read_wallet_balance(&opened.entry.name, opened.entry.network, &opened.db)?;
+                    let min_target = bal
+                        .synced_height
+                        .unwrap_or_else(|| opened.secrets.birthday_height());
+                    let exp = compute_bounded_expiry_height_for_network(
+                        u64::from(tip),
+                        min_target,
+                        opened.entry.network,
+                    )?;
+                    (u32::from(exp), Some(meta_from_lwd(&meta)))
+                };
+
+                let (pczt, fee_zat) = create_orchard_pczt(
+                    &mut opened.db,
+                    &to,
+                    amount_zat,
+                    memo.as_deref(),
+                    resolved_expiry,
+                    None,
+                )?;
+                let signer_view_path = if let Some(ref s_out) = signer_out {
+                    let redacted = redact_for_external_signer(&pczt, signer_view);
+                    write_pczt_file(s_out, redacted)?;
+                    Some(s_out.display().to_string())
+                } else {
+                    None
+                };
+                let (_bytes, inspection) = write_pczt_file(&out, pczt)?;
+                let res = PcztCreateResult {
+                    wallet: opened.entry.name,
+                    network: opened.entry.network,
+                    output_path: out.display().to_string(),
+                    signer_view_path,
+                    fee_zat,
+                    fee_zec: format_zatoshis(fee_zat),
+                    inspection,
+                };
+                let human = format!(
+                    "Created ZIP-374 PCZT at {} (fingerprint: {}, fee: {} {})",
+                    res.output_path,
+                    res.inspection.fingerprint_blake2b,
+                    res.fee_zec,
+                    res.network.unit_symbol()
+                );
+                emit_output_with_meta(json, &res, lwd_meta, &human);
+            }
+            PcztCommand::Inspect { file } => {
+                let (pczt, bytes) = read_pczt_file(&file)?;
+                let inspection = inspect_pczt(&pczt, &bytes)?;
+                let human = format!(
+                    "ZIP-374 PCZT ({})\nFingerprint: {}\nTx version: {} | Branch: {} ({}) | Expiry: {}\nOrchard actions: {} (signed: {}, proof: {}) | Ironwood actions: {} (signed: {}, proof: {})\nExternal outputs: {} ({} ZEC) | Ready to extract: {}",
+                    file.display(),
+                    inspection.fingerprint_blake2b,
+                    inspection.tx_version,
+                    inspection.consensus_branch_id,
+                    inspection.active_upgrade,
+                    inspection.expiry_height,
+                    inspection.orchard_actions,
+                    inspection.orchard_signed_actions,
+                    inspection.orchard_proof_present,
+                    inspection.ironwood_actions,
+                    inspection.ironwood_signed_actions,
+                    inspection.ironwood_proof_present,
+                    inspection.outputs.len(),
+                    inspection.total_external_output_zec,
+                    inspection.ready_to_extract
+                );
+                emit_output(json, &inspection, &human);
+            }
+            PcztCommand::Prove { file, out } => {
+                let (pczt, _bytes) = read_pczt_file(&file)?;
+                let proved = prove_pczt(pczt)?;
+                let (_out_bytes, inspection) = write_pczt_file(&out, proved)?;
+                let payload = serde_json::json!({
+                    "output_path": out.display().to_string(),
+                    "inspection": inspection,
+                });
+                let human = format!(
+                    "Proved ZIP-374 PCZT -> {} (fingerprint: {}, ready_to_extract: {})",
+                    out.display(),
+                    payload["inspection"]["fingerprint_blake2b"],
+                    payload["inspection"]["ready_to_extract"]
+                );
+                emit_output(json, &payload, &human);
+            }
+            PcztCommand::Sign { file, out, prove } => {
+                // Phase 3b runs completely offline with spending-key + policy isolation.
+                let opened = open_wallet(
+                    &data_dir,
+                    cli.wallet.as_deref(),
+                    LockKind::Shared,
+                    &cred_store,
+                    &cred_inputs,
+                )?;
+                opened.ensure_spending_capable("sign PCZT")?;
+                let (pczt, bytes) = read_pczt_file(&file)?;
+                let pre_inspect = inspect_pczt(&pczt, &bytes)?;
+                let conn =
+                    open_encrypted_connection(&opened.paths.db_path, opened.secrets.db_key())?;
+                enforce_signer_policy(&conn, &pre_inspect)?;
+
+                let mnemonic = opened.secrets.spending_mnemonic(&opened.entry.name)?;
+                let signer = LocalVaultPcztSigner::new(mnemonic);
+                let mut signed = signer.sign_pczt(pczt, opened.entry.network)?;
+                if prove {
+                    signed = prove_pczt(signed)?;
+                }
+                let (_out_bytes, inspection) = write_pczt_file(&out, signed)?;
+                let res = PcztSignResult {
+                    wallet: opened.entry.name,
+                    signer_kind: signer.signer_kind().to_string(),
+                    output_path: out.display().to_string(),
+                    proved: prove,
+                    policy_checked: true,
+                    inspection,
+                };
+                let human = format!(
+                    "Signed ZIP-374 PCZT with '{}' ({}) -> {} (ready_to_extract: {})",
+                    res.wallet, res.signer_kind, res.output_path, res.inspection.ready_to_extract
+                );
+                emit_output(json, &res, &human);
+            }
+            PcztCommand::Combine { files, out } => {
+                let mut loaded = Vec::with_capacity(files.len());
+                for f in &files {
+                    let (p, _) = read_pczt_file(f)?;
+                    loaded.push(p);
+                }
+                let combined = combine_pczts(loaded)?;
+                let (_out_bytes, inspection) = write_pczt_file(&out, combined)?;
+                let payload = serde_json::json!({
+                    "inputs": files.len(),
+                    "output_path": out.display().to_string(),
+                    "inspection": inspection,
+                });
+                let human = format!(
+                    "Combined {} PCZT file(s) -> {} (ready_to_extract: {})",
+                    files.len(),
+                    out.display(),
+                    payload["inspection"]["ready_to_extract"]
+                );
+                emit_output(json, &payload, &human);
+            }
+            PcztCommand::Broadcast {
+                file,
+                network,
+                dry_run,
+            } => {
+                let (pczt, bytes) = read_pczt_file(&file)?;
+                let inspection = inspect_pczt(&pczt, &bytes)?;
+                if dry_run {
+                    let (txid, raw_tx) = extract_pczt_transaction(pczt)?;
+                    let res = PcztBroadcastResult {
+                        txid,
+                        raw_tx_bytes: raw_tx.len(),
+                        dry_run: true,
+                        broadcasted: false,
+                        stored_in_wallet: None,
+                        inspection,
+                    };
+                    let human = format!(
+                        "Dry-run PCZT extraction OK\nTxid: {}\nRaw transaction size: {} bytes",
+                        res.txid, res.raw_tx_bytes
+                    );
+                    emit_output(json, &res, &human);
+                } else if cli.wallet.is_some() || network.is_none() {
+                    let mut opened = open_wallet(
+                        &data_dir,
+                        cli.wallet.as_deref(),
+                        LockKind::Exclusive,
+                        &cred_store,
+                        &cred_inputs,
+                    )?;
+                    let transport =
+                        NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir)
+                            .await?;
+                    let wallet_eps = opened.entry.configured_lwd_endpoints();
+                    let endpoints = resolve_endpoints_for_network(
+                        &data_dir,
+                        cli.lwd.as_deref(),
+                        &cli.lwd_fallbacks,
+                        &wallet_eps,
+                        opened.entry.network,
+                    )?;
+                    let local_tip = opened
+                        .db
+                        .chain_height()
+                        .map_err(|e| {
+                            ZecliError::Storage(format!("failed to read local chain height: {e}"))
+                        })?
+                        .map(u32::from)
+                        .unwrap_or(0);
+                    let backend_mode =
+                        resolve_effective_backend(&data_dir, cli.backend, opened.entry.backend)?;
+                    let (mut client, _, lwd_meta) = connect_verified_backend_with_fallback(
+                        &endpoints,
+                        opened.entry.network,
+                        local_tip,
+                        &transport,
+                        backend_mode,
+                    )
+                    .await?;
+                    let (txid, raw_tx) = extract_and_store_pczt_transaction(&mut opened.db, pczt)?;
+                    let raw_len = raw_tx.len();
+                    broadcast_raw_tx(&mut client, raw_tx).await?;
+                    let conn =
+                        open_encrypted_connection(&opened.paths.db_path, opened.secrets.db_key())?;
+                    let dest_label = inspection
+                        .outputs
+                        .first()
+                        .map(|o| o.address.as_str())
+                        .unwrap_or("pczt");
+                    record_spend(
+                        &conn,
+                        &txid,
+                        inspection.total_external_output_zat,
+                        dest_label,
+                        "pczt",
+                        chrono::Utc::now().timestamp(),
+                    )?;
+                    let res = PcztBroadcastResult {
+                        txid,
+                        raw_tx_bytes: raw_len,
+                        dry_run: false,
+                        broadcasted: true,
+                        stored_in_wallet: Some(opened.entry.name),
+                        inspection,
+                    };
+                    let human = format!(
+                        "Broadcasted ZIP-374 PCZT transaction {} ({} bytes)",
+                        res.txid, res.raw_tx_bytes
+                    );
+                    emit_output_with_meta(json, &res, Some(meta_from_lwd(&lwd_meta)), &human);
+                } else {
+                    let target_net = network.unwrap_or(WalletNetwork::Main);
+                    let transport =
+                        NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir)
+                            .await?;
+                    let endpoints = resolve_endpoints_for_network(
+                        &data_dir,
+                        cli.lwd.as_deref(),
+                        &cli.lwd_fallbacks,
+                        &[],
+                        target_net,
+                    )?;
+                    let backend_mode = resolve_effective_backend(&data_dir, cli.backend, None)?;
+                    let (mut client, _, lwd_meta) = connect_verified_backend_with_fallback(
+                        &endpoints,
+                        target_net,
+                        0,
+                        &transport,
+                        backend_mode,
+                    )
+                    .await?;
+                    let (txid, raw_tx) = extract_pczt_transaction(pczt)?;
+                    let raw_len = raw_tx.len();
+                    broadcast_raw_tx(&mut client, raw_tx).await?;
+                    let res = PcztBroadcastResult {
+                        txid,
+                        raw_tx_bytes: raw_len,
+                        dry_run: false,
+                        broadcasted: true,
+                        stored_in_wallet: None,
+                        inspection,
+                    };
+                    let human = format!(
+                        "Broadcasted ZIP-374 PCZT transaction {} ({} bytes)",
+                        res.txid, res.raw_tx_bytes
+                    );
+                    emit_output_with_meta(json, &res, Some(meta_from_lwd(&lwd_meta)), &human);
+                }
             }
         },
         Command::Swap { command } => match command {

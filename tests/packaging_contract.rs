@@ -38,6 +38,31 @@ fn release_workflow_covers_all_five_targets_checksums_provenance_and_crates_io()
         !build_step.contains("shell: bash"),
         "Build release binary step must not set `shell: bash` (breaks Windows openssl-src Perl)"
     );
+
+    // Issue #19 regression guard: publish-release runs without checkout, so it must pass
+    // `--repo "${GITHUB_REPOSITORY}"` and support idempotent `--clobber` uploads.
+    let publish_section = workflow
+        .split("publish-release:")
+        .nth(1)
+        .expect("publish-release job exists");
+    assert!(
+        publish_section.contains("--repo \"${GITHUB_REPOSITORY}\""),
+        "publish-release must pass --repo \"${{GITHUB_REPOSITORY}}\" to gh release"
+    );
+    assert!(
+        publish_section.contains("--clobber"),
+        "publish-release should support idempotent asset upload with --clobber"
+    );
+
+    // Issue #18 contract check: CI separates fmt, default check-and-test, and check-embedded-tor
+    // into parallel jobs.
+    let ci = std::fs::read_to_string(".github/workflows/ci.yml").expect("ci.yml exists");
+    for required_job in ["fmt:", "check-and-test:", "check-embedded-tor:"] {
+        assert!(
+            ci.contains(required_job),
+            "ci.yml missing parallel job '{required_job}'"
+        );
+    }
 }
 
 #[test]

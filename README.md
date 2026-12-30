@@ -11,6 +11,7 @@ Cross-platform headless Zcash utility CLI for humans, scripts, and AI agents on 
 ## Overview
 
 - **Standalone Zcash core:** Create, import (seed or watch-only UFVK), sync, inspect, shield, and send Orchard/Ironwood shielded ZEC across multiple isolated named wallets on macOS, Windows, and Linux with zero background daemon.
+- **Capability-scoped petty-cash envelopes and ZIP-374 PCZT signing:** Mint, fund, policy-cap, sweep, and retire isolated parent/child petty-cash wallets (`zecli envelope`), and separate unsigned transaction planning from offline policy-checked signing and Halo2 proving using ZIP-374 PCZTs (`zecli pczt`).
 - **Next-generation Zcash backends (Zebra and Zaino):** Auto-classifies compact-block gRPC servers (`Zaino` or `lightwalletd`) and backing full nodes (`Zebra` or `zcashd`), enforces explicit `--backend zaino` mode when migrating off legacy `zcashd`, includes a direct Zebra JSON-RPC adapter (`--backend zebra`) for verified probing, tree states, tx verification, and broadcast, and tracks Zcash network upgrades (NU6.3/Ironwood, NU7/ZIP-218 120-block expiry, NU8) directly from `librustzcash`.
 - **Automation and agent parity:** Every command provides clean human output by default, strict single-document `--json` output on `stdout`, non-interactive flags, and predictable exit codes (`0` ok, `2` usage, `3` auth, `4` policy block, `5` network/quote failure, `6` lock contention).
 - **Security and privacy baseline:** Encrypted-at-rest SQLCipher wallet databases (protecting UFVKs, memos, addresses, and history), in-process AEAD vaults (`XChaCha20-Poly1305`), OS credential store plus headless password-file/stdin/env authentication, advisory file locking, owner-only permissions (`0700`/`0600` on Unix and protected owner-only NTFS DACLs on Windows), TLS-only `lightwalletd`/Zaino on mainnet/testnet, explicit ordered fallback endpoints, optional `--proxy socks5h://...` routing, and an optional embedded Arti Tor transport (`--features embedded-tor`).
@@ -64,7 +65,7 @@ Verify an archive before running it:
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-gh attestation verify zecli-v0.3.0-aarch64-apple-darwin.tar.gz --repo rickmanelius/zecli
+gh attestation verify zecli-v0.4.0-aarch64-apple-darwin.tar.gz --repo rickmanelius/zecli
 ```
 
 ### Package Manager Templates
@@ -149,6 +150,43 @@ zecli swap receive --wallet petty-cash --from-asset base:USDC --amount-in 25 --r
 
 # Generate a one-time deposit address tied to a fresh diversified shielded address and wait for settlement
 zecli swap receive --wallet petty-cash --from-asset base:USDC --amount-in 25 --refund-to 0xYOUR_BASE_ADDRESS --json --wait
+```
+
+### Capability-Scoped Petty-Cash Envelopes (Parent / Child Wallets)
+
+```bash
+# Mint an isolated child envelope under `treasury`, attach soft spending caps, and fund it
+zecli envelope create agent-nightly --parent treasury --auth-mode vault --fund-zec 0.20 --max-tx-zec 0.05 --max-24h-zec 0.15 --label "nightly inference" --password-file ~/.config/zecli/treasury.pass --json
+
+# List active child envelopes
+zecli envelope list --parent treasury --json
+
+# Preview sweeping remaining spendable funds back to the parent wallet
+zecli envelope sweep agent-nightly --dry-run --password-file ~/.config/zecli/treasury.pass --json
+
+# Sweep funds back to the parent and retire the child envelope in one command
+zecli envelope retire agent-nightly --sweep --yes --password-file ~/.config/zecli/treasury.pass --json
+```
+
+### Two-Phase ZIP-374 PCZT Plan-and-Sign Workflow
+
+```bash
+# Phase 1 (Watch-only planner): build an unsigned ZIP-374 PCZT and compact signer view
+zecli --wallet auditor pczt create u1RECIPIENT 0.05 --out tx.pczt --signer-out signer.pczt --signer-view compact --json
+
+# Phase 2 (Any machine, offline): inspect outputs, branch, expiry, and BLAKE2b fingerprint
+zecli pczt inspect signer.pczt --json
+
+# Phase 3a (Planner, zero spending keys): generate Halo2 proofs offline in parallel
+zecli pczt prove tx.pczt --out proved.pczt --json
+
+# Phase 3b (Isolated signer, offline): enforce soft spending policy and sign with spending key
+zecli --wallet hot-signer pczt sign signer.pczt --out signed.pczt --password-file ~/.config/zecli/signer.pass --json
+
+# Phase 3c + Phase 4: combine proved + signed PCZTs, dry-run extract, and broadcast
+zecli pczt combine proved.pczt signed.pczt --out final.pczt --json
+zecli pczt broadcast final.pczt --dry-run --json
+zecli --wallet auditor pczt broadcast final.pczt --json
 ```
 
 ### Watch-Only (UFVK) Wallet Accounts

@@ -1,4 +1,5 @@
 use crate::config::{AuthMode, WalletNetwork};
+use crate::send::pczt::PcztSignerViewMode;
 use crate::sync::backend::BackendMode;
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
@@ -136,6 +137,16 @@ pub enum Command {
     Backend {
         #[command(subcommand)]
         command: BackendCommand,
+    },
+    /// Orchestrate capability-scoped petty-cash child envelopes (create, fund, list, sweep, retire).
+    Envelope {
+        #[command(subcommand)]
+        command: EnvelopeCommand,
+    },
+    /// Two-phase ZIP-374 PCZT plan-and-sign workflow (create, inspect, prove, sign, combine, broadcast).
+    Pczt {
+        #[command(subcommand)]
+        command: PcztCommand,
     },
     /// Bidirectional cross-chain swaps via Near Intents 1Click (decoupled from core Zcash commands).
     Swap {
@@ -297,6 +308,149 @@ pub enum BackendCommand {
         /// Optional block height to inspect active and next scheduled upgrade.
         #[arg(long)]
         height: Option<u32>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EnvelopeCommand {
+    /// Mint a capability-scoped child petty-cash wallet under a parent wallet, with optional soft policy caps and initial funding.
+    Create {
+        /// Unique name for the new child envelope wallet.
+        name: String,
+        /// Parent wallet that sponsors and receives sweeps from this envelope (defaults to --wallet / default wallet).
+        #[arg(long)]
+        parent: Option<String>,
+        /// Credential storage mode for the child wallet (keychain on desktop, vault on headless hosts).
+        #[arg(long, value_enum, default_value_t = AuthMode::Keychain)]
+        auth_mode: AuthMode,
+        /// Optional explicit birthday block height (skips querying lightwalletd when provided).
+        #[arg(long)]
+        birthday: Option<u32>,
+        /// Optional human or task label stored in non-secret wallet discovery metadata.
+        #[arg(long)]
+        label: Option<String>,
+        /// Optional initial shielded ZEC amount to fund from the parent wallet immediately.
+        #[arg(long)]
+        fund_zec: Option<String>,
+        /// Optional maximum ZEC allowed per single send or swap from this child envelope.
+        #[arg(long)]
+        max_tx_zec: Option<String>,
+        /// Optional maximum rolling 24-hour ZEC spend from this child envelope.
+        #[arg(long)]
+        max_24h_zec: Option<String>,
+        /// Optional repeatable allowed destination address for this child envelope.
+        #[arg(long = "allow-dest")]
+        allow_destinations: Vec<String>,
+        /// Optional vault passphrase file for the child wallet (defaults to ZECLI_CHILD_PASSWORD or parent credential input).
+        #[arg(long)]
+        child_password_file: Option<PathBuf>,
+        /// Preview envelope creation, policy, and optional funding transfer without creating files or broadcasting.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// List registered child petty-cash envelopes (optionally filtered by parent wallet).
+    List {
+        /// Optional parent wallet filter.
+        #[arg(long)]
+        parent: Option<String>,
+    },
+    /// Sweep all spendable funds from a child envelope back to its parent wallet's shielded address.
+    Sweep {
+        /// Child envelope wallet name to sweep.
+        name: String,
+        /// Optional vault passphrase file for the child wallet (defaults to ZECLI_CHILD_PASSWORD or parent credential input).
+        #[arg(long)]
+        child_password_file: Option<PathBuf>,
+        /// Preview exact sweep amount, fee, recipient, and expiry height without signing or broadcasting.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Retire and delete a child petty-cash envelope (optionally sweeping remaining funds back to the parent first).
+    Retire {
+        /// Child envelope wallet name to retire.
+        name: String,
+        /// Required confirmation flag for destructive envelope retirement.
+        #[arg(long)]
+        yes: bool,
+        /// Sweep spendable balance back to the parent wallet before deleting the child envelope.
+        #[arg(long)]
+        sweep: bool,
+        /// Allow deleting a child envelope even if funds remain (discarding local wallet files).
+        #[arg(long)]
+        force_nonempty: bool,
+        /// Optional vault passphrase file for the child wallet (defaults to ZECLI_CHILD_PASSWORD or parent credential input).
+        #[arg(long)]
+        child_password_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PcztCommand {
+    /// Phase 1 (Planner): Build an unsigned ZIP-374 `.pczt` proposal from any wallet (including watch-only UFVK wallets).
+    Create {
+        /// Recipient Zcash address.
+        to: String,
+        /// Exact ZEC amount to send (e.g. 0.05).
+        amount: String,
+        /// Output file path for the full ZIP-374 `.pczt` binary.
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional UTF-8 memo (shielded receivers only).
+        #[arg(long)]
+        memo: Option<String>,
+        /// Optional explicit expiry height (skips querying lightwalletd when provided).
+        #[arg(long)]
+        expiry_height: Option<u32>,
+        /// Optional path to also write a redacted signer view (`--signer-view full|compact`) for an air-gapped or hardware signer.
+        #[arg(long)]
+        signer_out: Option<PathBuf>,
+        /// Redaction level for `--signer-out` (default: compact).
+        #[arg(long, value_enum, default_value_t = PcztSignerViewMode::Compact)]
+        signer_view: PcztSignerViewMode,
+    },
+    /// Phase 2 (Verifier): Parse, validate, and inspect any ZIP-374 `.pczt` file offline without touching wallet keys.
+    Inspect {
+        /// Input `.pczt` file path.
+        file: PathBuf,
+    },
+    /// Phase 3a (Prover): Attach Halo2 Orchard/Ironwood ZK proofs to a `.pczt` offline without spending keys.
+    Prove {
+        /// Input `.pczt` file path.
+        file: PathBuf,
+        /// Output `.pczt` file path.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Phase 3b (Isolated Signer): Policy-check and sign a `.pczt` completely offline using the target spending wallet.
+    Sign {
+        /// Input `.pczt` file path.
+        file: PathBuf,
+        /// Output signed `.pczt` file path.
+        #[arg(long)]
+        out: PathBuf,
+        /// Also generate Halo2 Orchard/Ironwood proofs in the same offline signing step.
+        #[arg(long)]
+        prove: bool,
+    },
+    /// Phase 3c (Combiner): Merge two or more `.pczt` files (for example, planner-proved + air-gapped-signed).
+    Combine {
+        /// Input `.pczt` file paths (at least two).
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Output combined `.pczt` file path.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Phase 4 (Extractor & Broadcaster): Finalize spends, extract the signed transaction, optionally store in `--wallet`, and broadcast.
+    Broadcast {
+        /// Input fully proved and signed `.pczt` file path.
+        file: PathBuf,
+        /// Target network when broadcasting without `--wallet` (defaults to wallet network when `--wallet` is provided).
+        #[arg(long, value_enum)]
+        network: Option<WalletNetwork>,
+        /// Validate extraction and compute txid without broadcasting or mutating wallet state.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
