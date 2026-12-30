@@ -49,6 +49,7 @@ pub struct InboundSwapInput {
 #[derive(Debug, Clone, Serialize)]
 pub struct InboundSwapResult {
     pub provider: &'static str,
+    pub privacy_model: &'static str,
     pub direction: SwapDirection,
     pub dry_run: bool,
     pub swap_type: SwapType,
@@ -90,6 +91,7 @@ pub struct OutboundSwapInput {
 #[derive(Debug, Clone, Serialize)]
 pub struct OutboundSwapResult {
     pub provider: &'static str,
+    pub privacy_model: &'static str,
     pub dry_run: bool,
     pub swap_type: SwapType,
     pub destination_asset: String,
@@ -292,6 +294,7 @@ where
     if input.dry_run {
         return Ok(OutboundSwapResult {
             provider: provider.provider_name(),
+            privacy_model: provider.privacy_model(),
             dry_run: true,
             swap_type,
             destination_asset: format!("{}:{}", dest_token.blockchain, dest_token.symbol),
@@ -392,6 +395,7 @@ where
 
     Ok(OutboundSwapResult {
         provider: provider.provider_name(),
+        privacy_model: provider.privacy_model(),
         dry_run: false,
         swap_type,
         destination_asset: dest_label,
@@ -523,6 +527,7 @@ pub async fn execute_inbound_swap(
     if input.dry_run {
         return Ok(InboundSwapResult {
             provider: provider.provider_name(),
+            privacy_model: provider.privacy_model(),
             direction: SwapDirection::Inbound,
             dry_run: true,
             swap_type,
@@ -599,6 +604,7 @@ pub async fn execute_inbound_swap(
 
     Ok(InboundSwapResult {
         provider: provider.provider_name(),
+        privacy_model: provider.privacy_model(),
         direction: SwapDirection::Inbound,
         dry_run: false,
         swap_type,

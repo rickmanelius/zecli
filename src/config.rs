@@ -1,6 +1,7 @@
 use crate::error::{Result, ZecliError};
 use crate::fs_security::{ensure_private_dir, reject_if_symlink, write_private_file_atomic};
 use crate::storage::lock::{LockKind, WalletLock};
+use crate::swap::registry::SwapProviderKind;
 use crate::sync::backend::BackendMode;
 use crate::sync::zebra::{DEFAULT_LOCAL_ZEBRA_MAINNET_RPC, DEFAULT_LOCAL_ZEBRA_TESTNET_RPC};
 use clap::ValueEnum;
@@ -270,6 +271,8 @@ pub struct GlobalConfig {
     pub lwd_endpoints: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<BackendMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_provider: Option<SwapProviderKind>,
 }
 
 impl Default for GlobalConfig {
@@ -278,6 +281,7 @@ impl Default for GlobalConfig {
             version: 1,
             lwd_endpoints: BTreeMap::new(),
             backend: None,
+            swap_provider: None,
         }
     }
 }
@@ -368,5 +372,17 @@ impl GlobalConfig {
 
     pub fn clear_backend(&mut self) {
         self.backend = None;
+    }
+
+    pub fn swap_provider(&self) -> Option<SwapProviderKind> {
+        self.swap_provider
+    }
+
+    pub fn set_swap_provider(&mut self, provider: SwapProviderKind) {
+        self.swap_provider = Some(provider);
+    }
+
+    pub fn clear_swap_provider(&mut self) {
+        self.swap_provider = None;
     }
 }

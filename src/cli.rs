@@ -1,5 +1,6 @@
 use crate::config::{AuthMode, WalletNetwork};
 use crate::send::pczt::PcztSignerViewMode;
+use crate::swap::registry::SwapProviderKind;
 use crate::sync::backend::BackendMode;
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
@@ -270,6 +271,25 @@ pub enum ConfigCommand {
         #[command(subcommand)]
         command: BackendConfigCommand,
     },
+    /// Manage default cross-chain swap provider (near-intents or near-confidential).
+    Swap {
+        #[command(subcommand)]
+        command: SwapConfigCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SwapConfigCommand {
+    /// Show configured default swap provider.
+    Show,
+    /// Set global default swap provider (`near-intents` or `near-confidential`).
+    Set {
+        /// Swap provider identifier.
+        #[arg(value_enum)]
+        provider: SwapProviderKind,
+    },
+    /// Clear configured swap provider (reverts to `near-intents`).
+    Clear,
 }
 
 #[derive(Debug, Subcommand)]
@@ -481,18 +501,49 @@ pub enum LwdConfigCommand {
 
 #[derive(Debug, Args, Clone)]
 pub struct NearIntentsCommonArgs {
+    /// Cross-chain swap provider (defaults to configured default or `near-intents`).
+    #[arg(long, value_enum, env = "ZECLI_SWAP_PROVIDER")]
+    pub provider: Option<SwapProviderKind>,
+
+    /// Override the active swap provider's API base URL (allows local mock testing).
+    #[arg(long)]
+    pub provider_url: Option<String>,
+
     /// Override the Near Intents 1Click API base URL (allows local mock testing).
     #[arg(long = "1click-url", env = "ZECLI_NEAR_INTENTS_URL")]
     pub one_click_url: Option<String>,
 
+    /// Override the Near Intents Confidential Intents private-shard API base URL.
+    #[arg(long = "confidential-url", env = "ZECLI_CONFIDENTIAL_INTENTS_URL")]
+    pub confidential_url: Option<String>,
+
     /// Optional file containing a Near Intents 1Click JWT bearer token (waives extra platform fee).
     #[arg(long)]
     pub near_intents_jwt_file: Option<PathBuf>,
+
+    /// File containing a Confidential Intents session token (plain line or JSON `{session_token, session_id}`; rejects symlinks).
+    #[arg(long, conflicts_with = "session_token_stdin")]
+    pub session_token_file: Option<PathBuf>,
+
+    /// Read a Confidential Intents session token from standard input (one line; never pass secrets as CLI arguments).
+    #[arg(long, conflicts_with = "session_token_file")]
+    pub session_token_stdin: bool,
+
+    /// Explicitly opt into falling back to public Near Intents 1Click if the Confidential Intents private shard is unavailable (off by default; fail-closed).
+    #[arg(long)]
+    pub fallback_to_1click: bool,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum SwapCommand {
-    /// List supported tokens from Near Intents 1Click.
+    /// List registered cross-chain swap providers, privacy models, and fallback behavior.
+    Providers,
+    /// Verify authenticated Near Intents Confidential Intents session status and shard readiness.
+    SessionStatus {
+        #[command(flatten)]
+        api: NearIntentsCommonArgs,
+    },
+    /// List supported tokens from the selected cross-chain swap provider.
     Tokens {
         /// Optional chain filter (e.g. base, eth, sol, btc, arb).
         #[arg(long)]

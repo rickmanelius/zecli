@@ -1,5 +1,7 @@
+pub mod confidential;
 pub mod executor;
 pub mod near_intents;
+pub mod registry;
 
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
@@ -68,9 +70,19 @@ pub struct SwapStatusResponse {
     pub refunded_amount: Option<String>,
 }
 
-/// Decoupled outbound cross-chain swap provider trait so core Zcash commands never depend on Near Intents.
+/// Decoupled cross-chain swap provider trait so core Zcash commands never depend on any specific
+/// swap protocol or HTTP schema.
 pub trait SwapProvider: Send + Sync {
     fn provider_name(&self) -> &'static str;
+    fn privacy_model(&self) -> &'static str {
+        "public-1click-route"
+    }
+    fn is_custom_mock_url(&self) -> bool {
+        false
+    }
+    fn session_authenticated(&self) -> bool {
+        false
+    }
     fn list_tokens(&self) -> BoxFuture<'_, Result<Vec<SwapToken>>>;
     fn request_quote(&self, req: SwapQuoteRequest) -> BoxFuture<'_, Result<SwapQuote>>;
     fn submit_deposit_tx(&self, deposit_address: &str, txid: &str) -> BoxFuture<'_, Result<()>>;

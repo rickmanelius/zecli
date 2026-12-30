@@ -324,6 +324,14 @@ impl SwapProvider for NearIntentsClient {
         "near-intents-1click"
     }
 
+    fn privacy_model(&self) -> &'static str {
+        "public-1click-route"
+    }
+
+    fn is_custom_mock_url(&self) -> bool {
+        self.base_url.host_str().is_some_and(is_loopback_host)
+    }
+
     fn list_tokens(&self) -> BoxFuture<'_, Result<Vec<SwapToken>>> {
         Box::pin(async move {
             let url = self.endpoint("/v0/tokens")?;
