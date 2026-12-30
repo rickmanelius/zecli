@@ -16,7 +16,8 @@ pub mod wallet;
 
 use crate::cli::{
     BackendCommand, BackendConfigCommand, Cli, Command, ConfigCommand, EnvelopeCommand,
-    LwdConfigCommand, PcztCommand, PolicyCommand, SwapCommand, WalletCommand,
+    LwdConfigCommand, NearIntentsCommonArgs, PcztCommand, PolicyCommand, SwapCommand,
+    SwapConfigCommand, WalletCommand,
 };
 use crate::config::{
     GlobalConfig, WalletNetwork, resolve_backend_mode, resolve_data_dir, resolve_lwd_endpoints,
@@ -49,11 +50,18 @@ use crate::storage::db::open_encrypted_connection;
 use crate::storage::index::WalletIndex;
 use crate::storage::lock::LockKind;
 use crate::swap::SwapProvider;
+use crate::swap::confidential::{
+    ConfidentialIntentsClient, ENV_CONFIDENTIAL_SESSION_TOKEN,
+    resolve_confidential_session_credentials,
+};
 use crate::swap::executor::{
     InboundSwapInput, InboundSwapResult, OutboundSwapInput, OutboundSwapResult,
     execute_inbound_swap, execute_outbound_swap,
 };
-use crate::swap::near_intents::NearIntentsClient;
+use crate::swap::registry::{
+    SwapProviderBuildOptions, SwapProviderKind, build_swap_provider, list_swap_providers,
+    resolve_swap_provider_kind,
+};
 use crate::sync::backend::{BackendMode, network_upgrade_info, network_upgrade_schedule};
 use crate::sync::lwd::{ConnectedLwdMeta, LwdClient, connect_verified_backend_with_fallback};
 use crate::sync::scanner::{compute_bounded_expiry_height_for_network, validate_wire_height};
@@ -173,6 +181,34 @@ fn resolve_effective_backend(
         wallet_backend,
         global_cfg.backend_mode(),
     ))
+}
+
+fn resolve_swap_provider_for_cli(
+    data_dir: &Path,
+    api: &NearIntentsCommonArgs,
+    transport: &NetworkTransport,
+    password_stdin: bool,
+) -> Result<Box<dyn SwapProvider>> {
+    if api.session_token_stdin && password_stdin {
+        return Err(ZecliError::Usage(
+            "cannot combine --session-token-stdin with --password-stdin; pass one secret via file or environment variable".into(),
+        ));
+    }
+    let global_cfg = GlobalConfig::load(data_dir)?;
+    let provider = resolve_swap_provider_kind(api.provider, global_cfg.swap_provider());
+    let opts = SwapProviderBuildOptions {
+        provider,
+        provider_url: api.provider_url.clone(),
+        one_click_url: api.one_click_url.clone(),
+        confidential_url: api.confidential_url.clone(),
+        near_intents_jwt_file: api.near_intents_jwt_file.clone(),
+        session_token_file: api.session_token_file.clone(),
+        session_token_stdin: api.session_token_stdin,
+        fallback_to_1click: api.fallback_to_1click,
+    };
+    let stdin = std::io::stdin();
+    let mut locked = stdin.lock();
+    build_swap_provider(&opts, transport, Some(&mut locked))
 }
 
 fn emit_error(err: &ZecliError, json: bool) {
@@ -1275,6 +1311,52 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     }
                 }
             },
+            ConfigCommand::Swap { command } => match command {
+                SwapConfigCommand::Show => {
+                    let global_cfg = GlobalConfig::load(&data_dir)?;
+                    let effective = global_cfg
+                        .swap_provider()
+                        .unwrap_or(SwapProviderKind::NearIntents);
+                    let payload = serde_json::json!({
+                        "global": effective,
+                        "global_explicit": global_cfg.swap_provider(),
+                    });
+                    emit_output(
+                        json,
+                        &payload,
+                        &format!("Default swap provider: {}", effective.as_str()),
+                    );
+                }
+                SwapConfigCommand::Set { provider } => {
+                    GlobalConfig::with_exclusive_lock(&data_dir, |cfg| {
+                        cfg.set_swap_provider(provider);
+                        Ok(())
+                    })?;
+                    let payload = serde_json::json!({
+                        "scope": "global",
+                        "swap_provider": provider,
+                    });
+                    emit_output(
+                        json,
+                        &payload,
+                        &format!("Updated default swap provider to '{}'.", provider.as_str()),
+                    );
+                }
+                SwapConfigCommand::Clear => {
+                    GlobalConfig::with_exclusive_lock(&data_dir, |cfg| {
+                        cfg.clear_swap_provider();
+                        Ok(())
+                    })?;
+                    emit_output(
+                        json,
+                        &serde_json::json!({
+                            "scope": "global",
+                            "cleared": true,
+                        }),
+                        "Cleared default swap provider (reverted to near-intents).",
+                    );
+                }
+            },
         },
         Command::Backend { command } => match command {
             BackendCommand::Probe {
@@ -2360,15 +2442,76 @@ async fn dispatch(cli: Cli) -> Result<()> {
             }
         },
         Command::Swap { command } => match command {
+            SwapCommand::Providers => {
+                let providers = list_swap_providers();
+                let global_cfg = GlobalConfig::load(&data_dir)?;
+                let default_provider = global_cfg
+                    .swap_provider()
+                    .unwrap_or(SwapProviderKind::NearIntents);
+                let payload = serde_json::json!({
+                    "default_provider": default_provider,
+                    "providers": providers,
+                });
+                let human = providers
+                    .iter()
+                    .map(|p| {
+                        let marker = if p.id == default_provider.as_str() {
+                            " [default]"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "{}{marker}: {} (privacy: {}, auth_required: {}, endpoint: {})",
+                            p.id,
+                            p.wire_provider_name,
+                            p.privacy_model,
+                            p.requires_session_auth,
+                            p.default_endpoint
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                emit_output(json, &payload, &human);
+            }
+            SwapCommand::SessionStatus { api } => {
+                if api.session_token_stdin && cli.password_stdin {
+                    return Err(ZecliError::Usage(
+                        "cannot combine --session-token-stdin with --password-stdin".into(),
+                    ));
+                }
+                let transport =
+                    NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir).await?;
+                let stdin = std::io::stdin();
+                let mut locked = stdin.lock();
+                let creds = resolve_confidential_session_credentials(
+                    api.session_token_file.as_deref(),
+                    api.session_token_stdin,
+                    Some(&mut locked),
+                )?
+                .ok_or_else(|| {
+                    ZecliError::Auth(format!(
+                        "confidential session credentials required; pass --session-token-file, --session-token-stdin, or set {ENV_CONFIDENTIAL_SESSION_TOKEN}"
+                    ))
+                })?;
+                let conf_url = api
+                    .confidential_url
+                    .as_deref()
+                    .or(api.provider_url.as_deref());
+                let client =
+                    ConfidentialIntentsClient::with_transport(conf_url, &transport, creds)?;
+                let status = client.verify_session().await?;
+                let human = format!(
+                    "Confidential Intents session active: {} (shard: {}, session: {:?}, expires: {:?})",
+                    status.active, status.shard, status.session_id, status.expires_at
+                );
+                emit_output_with_meta(json, &status, meta_from_transport(&transport), &human);
+            }
             SwapCommand::Tokens { chain, symbol, api } => {
                 let transport =
                     NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir).await?;
-                let ni = NearIntentsClient::with_transport(
-                    api.one_click_url.as_deref(),
-                    &transport,
-                    api.near_intents_jwt_file.as_deref(),
-                )?;
-                let mut tokens = ni.list_tokens().await?;
+                let provider =
+                    resolve_swap_provider_for_cli(&data_dir, &api, &transport, cli.password_stdin)?;
+                let mut tokens = provider.list_tokens().await?;
                 if let Some(ref c) = chain {
                     tokens.retain(|t| t.blockchain.eq_ignore_ascii_case(c));
                 }
@@ -2586,12 +2729,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
             } => {
                 let transport =
                     NetworkTransport::from_cli(cli.proxy.as_deref(), cli.tor, &data_dir).await?;
-                let ni = NearIntentsClient::with_transport(
-                    api.one_click_url.as_deref(),
-                    &transport,
-                    api.near_intents_jwt_file.as_deref(),
-                )?;
-                let st = ni.get_status(&deposit_address).await?;
+                let provider =
+                    resolve_swap_provider_for_cli(&data_dir, &api, &transport, cli.password_stdin)?;
+                let st = provider.get_status(&deposit_address).await?;
                 let human = format!(
                     "Deposit address: {}\nStatus: {}\nDestination tx: {:?}",
                     st.deposit_address, st.status, st.destination_tx_hash
@@ -2644,10 +2784,11 @@ async fn run_swap_flow(
     } else {
         derive_new_shielded_address(&mut opened.db)?
     };
-    let ni = NearIntentsClient::with_transport(
-        params.api.one_click_url.as_deref(),
+    let provider = resolve_swap_provider_for_cli(
+        data_dir,
+        &params.api,
         transport,
-        params.api.near_intents_jwt_file.as_deref(),
+        cred_inputs.password_stdin,
     )?;
     let bal = read_wallet_balance(&opened.entry.name, opened.entry.network, &opened.db)?;
     let conn = open_encrypted_connection(&opened.paths.db_path, opened.secrets.db_key())?;
@@ -2679,7 +2820,7 @@ async fn run_swap_flow(
     let input = OutboundSwapInput {
         wallet_name: opened.entry.name.clone(),
         network: opened.entry.network,
-        allow_non_mainnet_mock: ni.is_custom_mock_url(),
+        allow_non_mainnet_mock: provider.is_custom_mock_url(),
         to_asset: params.to_asset,
         destination_address: params.to,
         amount_zec: params.amount_zec,
@@ -2700,7 +2841,7 @@ async fn run_swap_flow(
             .to_string(),
     );
     let result = execute_outbound_swap(
-        &ni,
+        provider.as_ref(),
         &mut lwd,
         &conn,
         &input,
@@ -2755,17 +2896,18 @@ async fn run_inbound_swap_flow(
     // Derive a fresh diversified shielded receiving address for every inbound swap (works on
     // both standard and watch-only UFVK wallets with zero spending authority required).
     let receiving_address = derive_new_shielded_address(&mut opened.db)?;
-    let ni = NearIntentsClient::with_transport(
-        params.api.one_click_url.as_deref(),
+    let provider = resolve_swap_provider_for_cli(
+        data_dir,
+        &params.api,
         transport,
-        params.api.near_intents_jwt_file.as_deref(),
+        cred_inputs.password_stdin,
     )?;
     let conn = open_encrypted_connection(&opened.paths.db_path, opened.secrets.db_key())?;
 
     let input = InboundSwapInput {
         wallet_name: opened.entry.name.clone(),
         network: opened.entry.network,
-        allow_non_mainnet_mock: ni.is_custom_mock_url(),
+        allow_non_mainnet_mock: provider.is_custom_mock_url(),
         from_asset: params.from_asset,
         refund_address: params.refund_to,
         amount_in: params.amount_in,
@@ -2778,5 +2920,5 @@ async fn run_inbound_swap_flow(
         poll_interval: Duration::from_secs(5),
         receiving_address,
     };
-    execute_inbound_swap(&ni, &conn, &input).await
+    execute_inbound_swap(provider.as_ref(), &conn, &input).await
 }

@@ -15,7 +15,7 @@ Cross-platform headless Zcash utility CLI for humans, scripts, and AI agents on 
 - **Next-generation Zcash backends (Zebra and Zaino):** Auto-classifies compact-block gRPC servers (`Zaino` or `lightwalletd`) and backing full nodes (`Zebra` or `zcashd`), enforces explicit `--backend zaino` mode when migrating off legacy `zcashd`, includes a direct Zebra JSON-RPC adapter (`--backend zebra`) for verified probing, tree states, tx verification, and broadcast, and tracks Zcash network upgrades (NU6.3/Ironwood, NU7/ZIP-218 120-block expiry, NU8) directly from `librustzcash`.
 - **Automation and agent parity:** Every command provides clean human output by default, strict single-document `--json` output on `stdout`, non-interactive flags, and predictable exit codes (`0` ok, `2` usage, `3` auth, `4` policy block, `5` network/quote failure, `6` lock contention).
 - **Security and privacy baseline:** Encrypted-at-rest SQLCipher wallet databases (protecting UFVKs, memos, addresses, and history), in-process AEAD vaults (`XChaCha20-Poly1305`), OS credential store plus headless password-file/stdin/env authentication, advisory file locking, owner-only permissions (`0700`/`0600` on Unix and protected owner-only NTFS DACLs on Windows), TLS-only `lightwalletd`/Zaino on mainnet/testnet, explicit ordered fallback endpoints, optional `--proxy socks5h://...` routing, and an optional embedded Arti Tor transport (`--features embedded-tor`).
-- **Decoupled bidirectional Near Intents swaps:** Quote, dry-run, execute, and track both outbound (`swap send`) and inbound (`swap receive`) shielded ZEC swaps with external chains (Base, Ethereum, Solana, Bitcoin) while keeping core Zcash wallet operations independent.
+- **Decoupled pluggable cross-chain swaps (Near Intents 1Click and Confidential Intents):** Select providers with `--provider <near-intents|near-confidential>` (or `zecli config swap set`), list capabilities via `zecli swap providers`, verify private-shard sessions via `zecli swap session-status`, and quote, dry-run, execute, and track both outbound (`swap send`) and inbound (`swap receive`) shielded ZEC swaps while keeping core Zcash wallet operations independent.
 
 ## Installation and Bootstrapping
 
@@ -65,7 +65,7 @@ Verify an archive before running it:
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-gh attestation verify zecli-v0.4.0-aarch64-apple-darwin.tar.gz --repo rickmanelius/zecli
+gh attestation verify zecli-v0.5.0-aarch64-apple-darwin.tar.gz --repo rickmanelius/zecli
 ```
 
 ### Package Manager Templates
@@ -141,6 +141,30 @@ zecli swap send --wallet petty-cash --amount-out 10 --to-asset base:USDC --to 0x
 # 4. Execute from a bash script or cron job
 zecli swap send --wallet petty-cash --amount-out 10 --to-asset base:USDC --to 0xYOUR_BASE_ADDRESS --max-zec 0.5 --password-file ~/.config/zecli/petty.pass --json --wait
 ```
+
+### Pluggable Swap Providers and Confidential Intents Sessions
+
+```bash
+# List registered cross-chain swap providers, privacy models, and fallback semantics
+zecli swap providers --json
+
+# Set a global default swap provider
+zecli config swap set near-confidential
+
+# Verify an authenticated Confidential Intents session (credentials via file, stdin, or ZECLI_CONFIDENTIAL_SESSION_TOKEN)
+zecli swap session-status --session-token-file ~/.config/zecli/confidential.session --json
+
+# Execute an outbound confidential swap on Near's private shard (fails closed on missing auth or shard outage)
+zecli swap send --provider near-confidential --session-token-file ~/.config/zecli/confidential.session --wallet petty-cash --amount-out 10 --to-asset base:USDC --to 0xYOUR_BASE_ADDRESS --max-zec 0.5 --dry-run --json
+
+# Explicitly opt into public 1Click fallback if the private shard is unavailable
+zecli swap send --provider near-confidential --session-token-file ~/.config/zecli/confidential.session --fallback-to-1click --wallet petty-cash --amount-out 10 --to-asset base:USDC --to 0xYOUR_BASE_ADDRESS --max-zec 0.5 --dry-run --json
+```
+
+**Confidential privacy and fallback guarantees:**
+- Public `near-intents` (`near-intents-1click`) submits standard 1Click quotes visible to public solvers.
+- Authenticated `near-confidential` (`near-intents-confidential`) routes token discovery, quotes, deposit notifications, and status checks over authenticated private-shard session endpoints (`executionMode: "CONFIDENTIAL_SHARD"`), keeping credentials strictly out of CLI arguments (non-symlinked file, stdin, or `ZECLI_CONFIDENTIAL_SESSION_TOKEN`).
+- Confidential mode fails closed by default: `zecli` refuses to downgrade silently to public 1Click on auth failure (exit code `3`) or private-shard outage (exit code `5`). Pass `--fallback-to-1click` only when availability takes precedence over private-shard execution; the JSON output records the active `provider` and `privacy_model` explicitly.
 
 ### Acquire Shielded ZEC from an External Chain (Inbound Swap)
 

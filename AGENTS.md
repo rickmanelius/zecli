@@ -52,9 +52,9 @@ cargo test --features embedded-tor --test tor_transport
 - `src/sync/`: Compact-block gRPC sync (`mod.rs`, `lwd.rs`, `scanner.rs`, `transparent.rs`, `enhance.rs`), Zebra/Zaino backend classification and `librustzcash` upgrade tracking (`backend.rs`), direct Zebra JSON-RPC adapter (`zebra.rs`), SOCKS5h proxy (`proxy.rs`), and optional embedded Arti Tor (`tor.rs`).
 - `src/send/`: Dry-run transfer planning and fee verification (`builder.rs`), Orchard proving/signing and broadcast (`broadcast.rs`), and two-phase ZIP-374 PCZT plan-and-sign workflow + `PcztSigner` boundary (`pczt.rs`).
 - `src/policy/`: Optional per-wallet soft spending limits (`rules.rs`) and rolling 24h spend ledger (`ledger.rs`).
-- `src/swap/`: Decoupled `SwapProvider` trait (`mod.rs`), Near Intents 1Click client (`near_intents.rs`), and outbound/inbound swap execution (`executor.rs`).
+- `src/swap/`: Decoupled `SwapProvider` trait (`mod.rs`), provider registry and CLI selection (`registry.rs`), Near Intents 1Click client (`near_intents.rs`), Near Intents Confidential Intents private-shard session client and opt-in fallback (`confidential.rs`), and outbound/inbound swap execution (`executor.rs`).
 - `packaging/` and `.github/workflows/release.yml`: 5-target release workflow, SHA-256 checksums, SLSA attestations, crates.io publishing, and Homebrew/Scoop/Winget manifest templates (`packaging/update-manifests.sh`).
-- `tests/`: Integration and contract suites (`cli_contract.rs`, `backend_adapters.rs`, `envelope_orchestration.rs`, `pczt_workflow.rs`, `sync_hardening.rs`, `wallet_lifecycle.rs`, `send_flows.rs`, `policy_guardrails.rs`, `secret_vault.rs`, `storage_security.rs`, `near_intents_swap.rs`, `tor_transport.rs`, `packaging_contract.rs`).
+- `tests/`: Integration and contract suites (`cli_contract.rs`, `backend_adapters.rs`, `envelope_orchestration.rs`, `pczt_workflow.rs`, `confidential_and_providers.rs`, `sync_hardening.rs`, `wallet_lifecycle.rs`, `send_flows.rs`, `policy_guardrails.rs`, `secret_vault.rs`, `storage_security.rs`, `near_intents_swap.rs`, `tor_transport.rs`, `packaging_contract.rs`).
 
 ## Release and Packaging Checklist
 
